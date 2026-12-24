@@ -1,0 +1,16 @@
+[tool.poetry]
+name = "author-diversity"
+version = "0.1.0"
+description = "Code for data retrieval + munging for author diversity project"
+authors = ["Your Name <you@example.com>"]
+readme = "README.md"
+packages = [{include = "author_diversity"}]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<4.0"
+pyarrow = "^27.0.0"
+
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
