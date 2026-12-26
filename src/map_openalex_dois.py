@@ -3,15 +3,16 @@
 Run from the repository root with poetry run python src/map_openalex_dois.py.
 DuckDB's httpfs extension must be available for the public S3 reads.
 
-Both sources are partitioned by the same normalized DOI. Each OpenAlex
-file is read in one batch, and each partition is joined independently.
-This uses scratch space for the DOI and ID columns and bounds the size of
-each join without rescanning the remote snapshot for every partition.
+Each pass stages a group of partitions defined by the normalized DOI,
+scans the OpenAlex DOI and ID columns, and writes that group's results.
+The scratch files are removed before the next pass. Smaller groups use
+less scratch space and require more scans of the remote files.
 """
 
 import argparse
 import json
 from pathlib import Path
+from shutil import disk_usage
 from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.request import urlopen
@@ -25,6 +26,7 @@ import pyarrow.parquet as pq
 SNAPSHOT_DATE = "2026-10-14"
 WORKS_PREFIX = "s3://openalex/data/parquet/works/"
 MANIFEST_URL = "https://openalex.s3.amazonaws.com/data/parquet/works/manifest.json"
+MIN_FREE_BYTES = 512 * 1024**2
 OUTPUT_SCHEMA = pa.schema([
     ("doi", pa.string()),
     ("openalex_id", pa.string()),
@@ -51,55 +53,61 @@ def snapshot_files():
     return files
 
 
-def partition_study(db, doi_path, destination, study_batch_rows):
-    """Scan the study DOI column once and report each batch written to disk."""
+def check_disk_space(*directories):
+    """Stop before another batch when a volume is low on free space."""
+    for path in directories:
+        free_bytes = disk_usage(path).free
+        if free_bytes < MIN_FREE_BYTES:
+            raise OSError(f"Less than 512 MiB free at {path}. Use fewer partitions per pass "
+                          "or provide more space for scratch files and the final output.")
+
+
+def partition_study(db, study, destination, study_batch_rows, disk_paths):
+    """Stage study rows whose DOI buckets fall in the current pass."""
     started = monotonic()
-    print(f"Reading and partitioning study DOIs from {doi_path}.", flush=True)
-    staged_rows = 0
-    with pq.ParquetFile(doi_path) as study:
-        schema = study.schema_arrow
-        doi_type = schema.field("doi").type if "doi" in schema.names else None
-        if doi_type not in (pa.string(), pa.large_string()):
-            raise ValueError("Expected a VARCHAR doi column in the study Parquet")
-        input_rows = study.metadata.num_rows
-        print(f"Staging {input_rows:,} study DOI rows in batches of up to "
-              f"{study_batch_rows:,}.", flush=True)
-        for batch in study.iter_batches(batch_size=study_batch_rows, columns=["doi"]):
-            db.register("study_batch", batch)
-            try:
-                written, = db.execute("""
-                    COPY (
-                        SELECT doi, normalize_doi(doi) AS doi_key, doi_bucket(doi_key) AS bucket
-                        FROM study_batch
-                    ) TO $path (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket), APPEND)
-                """, {"path": str(destination)}).fetchall()[0]
-            finally:
-                db.unregister("study_batch")
-            if written != batch.num_rows:
-                raise ValueError("Staged study batch row count differs from input batch")
-            staged_rows += written
-            print(f"Staged {staged_rows:,} of {input_rows:,} study DOI rows "
-                  f"({staged_rows / input_rows:.1%}) in {monotonic() - started:.1f}s.", flush=True)
-    if staged_rows != input_rows:
-        raise ValueError("Staged study row count differs from input")
-    return input_rows
+    input_rows = study.metadata.num_rows
+    print(f"Scanning {input_rows:,} study DOI rows for this pass.", flush=True)
+    scanned_rows = staged_rows = 0
+    for batch in study.iter_batches(batch_size=study_batch_rows, columns=["doi"]):
+        check_disk_space(*disk_paths)
+        db.register("study_batch", batch)
+        try:
+            written, = db.execute("""
+                COPY (
+                    SELECT doi, normalize_doi(doi) AS doi_key, doi_bucket(doi_key) AS bucket
+                    FROM study_batch
+                    WHERE in_pass(bucket)
+                ) TO $path (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket), APPEND)
+            """, {"path": str(destination)}).fetchall()[0]
+        finally:
+            db.unregister("study_batch")
+        scanned_rows += batch.num_rows
+        staged_rows += written
+        print(f"Scanned {scanned_rows:,} of {input_rows:,} study rows and staged "
+              f"{staged_rows:,} for this pass in {monotonic() - started:.1f}s.", flush=True)
+    if scanned_rows != input_rows:
+        raise ValueError("Scanned study row count differs from input")
+    return staged_rows
 
 
-def partition_works(db, works_files, destination, file_batch_size):
-    """Stage OpenAlex work keys and IDs in batches of source files."""
-    # Only read the two columns used in the mapping. Null work DOIs and IDs
-    # cannot produce a usable match. APPEND keeps earlier batches in place.
+def partition_works(db, works_files, destination, file_batch_size, disk_paths):
+    """Keep only Works matches to keys staged for this pass."""
     for start in range(0, len(works_files), file_batch_size):
+        check_disk_space(*disk_paths)
         batch = works_files[start:start + file_batch_size]
         end = start + len(batch)
         batch_started = monotonic()
         print(f"Reading Works files {start + 1:,}–{end:,} of {len(works_files):,}.", flush=True)
         work_rows, = db.execute("""
             COPY (
-                SELECT normalize_doi(doi) AS doi_key, id AS openalex_id,
-                       doi_bucket(doi_key) AS bucket
-                FROM read_parquet($files, hive_partitioning = false)
-                WHERE doi_key IS NOT NULL AND id IS NOT NULL
+                SELECT w.doi_key, w.openalex_id, w.bucket
+                FROM (
+                    SELECT normalize_doi(doi) AS doi_key, id AS openalex_id,
+                           doi_bucket(doi_key) AS bucket
+                    FROM read_parquet($files, hive_partitioning = false)
+                    WHERE doi_key IS NOT NULL AND id IS NOT NULL AND in_pass(bucket)
+                ) w
+                SEMI JOIN study_keys s ON w.doi_key = s.doi_key
             ) TO $path (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket), APPEND)
         """, {"files": batch, "path": str(destination)}).fetchall()[0]
         print(f"Staged {work_rows:,} DOI and ID pairs in {monotonic() - batch_started:.1f}s. "
@@ -122,7 +130,6 @@ def map_partition(db, study_files, works_files):
         WITH matches AS (
             SELECT w.doi_key, list(DISTINCT w.openalex_id ORDER BY w.openalex_id) AS ids
             FROM works_partition w
-            SEMI JOIN study_partition s ON w.doi_key = s.doi_key
             GROUP BY w.doi_key
         )
         SELECT s.doi,
@@ -133,70 +140,105 @@ def map_partition(db, study_files, works_files):
     """).to_arrow_reader(65_536)
 
 
+def configure_pass(db, scratch, partitions, first, end, memory_limit, threads):
+    """Configure a fresh connection so its spill is released after this pass."""
+    db.execute("SET memory_limit = ?", [memory_limit])
+    db.execute("SET threads = ?", [threads])
+    db.execute("SET temp_directory = ?", [str(scratch / "spill")])
+    db.execute("SET max_temp_directory_size = '1GB'")
+    db.execute("SET preserve_insertion_order = false")
+    db.execute("SET enable_external_file_cache = false")
+    db.execute("SET partitioned_write_max_open_files = 32")
+    db.execute("SET partitioned_write_flush_threshold = 32768")
+    db.execute("SET VARIABLE partition_count = ?", [partitions])
+    db.execute("SET VARIABLE first_bucket = ?", [first])
+    db.execute("SET VARIABLE end_bucket = ?", [end])
+    db.execute(r"""
+        CREATE TEMP MACRO normalize_doi(value) AS nullif(
+            trim(regexp_replace(lower(trim(value)), '^(https?://(dx\.)?doi\.org/|doi:)', '')),
+            ''
+        );
+        CREATE TEMP MACRO doi_bucket(key) AS
+            hash(key) % getvariable('partition_count');
+        CREATE TEMP MACRO in_pass(bucket) AS
+            bucket >= getvariable('first_bucket') AND bucket < getvariable('end_bucket');
+    """)
+
+
 def map_dois(doi_path, output, works_files, *, file_batch_size=16, study_batch_rows=2_000_000,
-             partitions=128, memory_limit="4GB", threads=2, scratch_dir=None):
+             partitions=128, partitions_per_pass=16, memory_limit="4GB", threads=2,
+             scratch_dir=None):
     """Build a compressed mapping and publish it after checking rows and schema."""
     if output.exists():
         raise FileExistsError(f"Choose a new output path. {output} already exists")
-    if min(file_batch_size, study_batch_rows, partitions, threads) < 1:
-        raise ValueError("Batch size, partition count and threads must be positive")
+    if min(file_batch_size, study_batch_rows, partitions, partitions_per_pass, threads) < 1:
+        raise ValueError("Batch size, partition counts and threads must be positive")
     started = monotonic()
     output.parent.mkdir(parents=True, exist_ok=True)
+    scratch_parent = scratch_dir or output.parent
+    disk_paths = tuple(dict.fromkeys((output.parent, scratch_parent)))
+    check_disk_space(*disk_paths)
     schema = OUTPUT_SCHEMA.with_metadata({
         "openalex_snapshot_date": SNAPSHOT_DATE,
         "openalex_manifest": MANIFEST_URL,
         "duckdb_version": duckdb.__version__,
     })
-    # Keep the partial output beside its destination and the scratch files in
-    # the requested scratch directory. Both are cleaned up on an exception.
+    # Keep one open output writer across passes so finalizing the file needs
+    # no second copy. Each pass owns a temporary directory and DuckDB session.
     with (TemporaryDirectory(dir=output.parent) as publish_dir,
-          TemporaryDirectory(dir=scratch_dir or output.parent) as scratch_path,
-          duckdb.connect() as db):
+          pq.ParquetFile(doi_path) as study):
         staging = Path(publish_dir) / "mapping.parquet"
-        scratch = Path(scratch_path)
+        doi_type = study.schema_arrow.field("doi").type if "doi" in study.schema_arrow.names else None
+        if doi_type not in (pa.string(), pa.large_string()):
+            raise ValueError("Expected a VARCHAR doi column in the study Parquet")
+        input_rows = study.metadata.num_rows
         print(f"Mapping DOIs to {output} with {partitions:,} partitions, "
-              f"{threads:,} DuckDB threads, and a {memory_limit} buffer limit. "
-              f"Scratch directory is {scratch}.", flush=True)
-        db.execute("SET memory_limit = ?", [memory_limit])
-        db.execute("SET threads = ?", [threads])
-        db.execute("SET temp_directory = ?", [str(scratch / "spill")])
-        db.execute("SET preserve_insertion_order = false")
-        db.execute("SET enable_external_file_cache = false")
-        db.execute("SET partitioned_write_max_open_files = 32")
-        db.execute("SET partitioned_write_flush_threshold = 32768")
-        db.execute("SET VARIABLE partition_count = ?", [partitions])
-        db.execute(r"""
-            CREATE TEMP MACRO normalize_doi(value) AS nullif(
-                trim(regexp_replace(lower(trim(value)), '^(https?://(dx\.)?doi\.org/|doi:)', '')),
-                ''
-            );
-            CREATE TEMP MACRO doi_bucket(key) AS
-                hash(key) % getvariable('partition_count');
-        """)
-        input_rows = partition_study(db, doi_path, scratch / "study", study_batch_rows)
-        if input_rows:
-            partition_works(db, works_files, scratch / "works", file_batch_size)
+              f"up to {partitions_per_pass:,} per pass, {threads:,} DuckDB threads, "
+              f"and a {memory_limit} buffer limit. Scratch location is {scratch_parent}.",
+              flush=True)
         unique = ambiguous = joined_rows = 0
-        print("Joining DOI partitions and writing Parquet.", flush=True)
         with pq.ParquetWriter(staging, schema, compression="zstd") as writer:
-            for bucket in range(partitions):
-                bucket_name = f"bucket={bucket}"
-                study = sorted(str(path) for path in
-                               (scratch / "study" / bucket_name).glob("*.parquet"))
-                if not study:
-                    continue
-                works = sorted(str(path) for path in
-                               (scratch / "works" / bucket_name).glob("*.parquet"))
-                partition_started = monotonic()
-                print(f"Joining DOI partition {bucket + 1:,} of {partitions:,}.", flush=True)
-                with map_partition(db, study, works) as reader:
-                    for batch in reader:
-                        joined_rows += len(batch)
-                        unique += len(batch) - batch.column("openalex_id").null_count
-                        ambiguous += len(batch) - batch.column("candidate_openalex_ids").null_count
-                        writer.write_batch(batch)
-                print(f"Joined partition {bucket + 1:,} in "
-                      f"{monotonic() - partition_started:.1f}s. "
+            for first in range(0, partitions if input_rows else 0, partitions_per_pass):
+                end = min(first + partitions_per_pass, partitions)
+                print(f"Starting pass for DOI partitions {first + 1:,}–{end:,} "
+                      f"of {partitions:,}.", flush=True)
+                with TemporaryDirectory(dir=scratch_parent) as scratch_path, duckdb.connect() as db:
+                    scratch = Path(scratch_path)
+                    configure_pass(db, scratch, partitions, first, end, memory_limit, threads)
+                    staged_rows = partition_study(db, study, scratch / "study",
+                                                  study_batch_rows, disk_paths)
+                    if not staged_rows:
+                        continue
+                    check_disk_space(*disk_paths)
+                    db.execute("""
+                        CREATE TEMP TABLE study_keys AS
+                        SELECT DISTINCT doi_key FROM read_parquet(?, hive_partitioning = false)
+                        WHERE doi_key IS NOT NULL
+                    """, [str(scratch / "study" / "bucket=*" / "*.parquet")])
+                    partition_works(db, works_files, scratch / "works", file_batch_size, disk_paths)
+                    db.execute("DROP TABLE study_keys")
+                    pass_start_rows = joined_rows
+                    for bucket in range(first, end):
+                        bucket_name = f"bucket={bucket}"
+                        study_files = sorted(str(path) for path in
+                                             (scratch / "study" / bucket_name).glob("*.parquet"))
+                        if not study_files:
+                            continue
+                        matching_files = sorted(str(path) for path in
+                                                (scratch / "works" / bucket_name).glob("*.parquet"))
+                        print(f"Joining DOI partition {bucket + 1:,} of {partitions:,}.", flush=True)
+                        check_disk_space(*disk_paths)
+                        with map_partition(db, study_files, matching_files) as reader:
+                            for batch in reader:
+                                check_disk_space(*disk_paths)
+                                writer.write_batch(batch)
+                                joined_rows += len(batch)
+                                unique += len(batch) - batch.column("openalex_id").null_count
+                                ambiguous += len(batch) - batch.column("candidate_openalex_ids").null_count
+                    if joined_rows - pass_start_rows != staged_rows:
+                        raise ValueError("Joined row count differs from study rows staged for this pass")
+                check_disk_space(*disk_paths)
+                print(f"Finished pass and removed its scratch files. "
                       f"{joined_rows:,} of {input_rows:,} DOI rows written.", flush=True)
         print("Validating Parquet row count and schema.", flush=True)
         with pq.ParquetFile(staging) as written:
@@ -222,6 +264,8 @@ def main():
                         help="Study DOI rows per staging batch (default 2,000,000)")
     parser.add_argument("--partitions", type=int, default=128,
                         help="DOI partitions joined individually (default 128)")
+    parser.add_argument("--partitions-per-pass", type=int, default=16,
+                        help="Partitions staged at once (default 16). Lower for less scratch space.")
     parser.add_argument("--memory-limit", default="4GB", help="DuckDB buffer limit (default 4GB)")
     parser.add_argument("--threads", type=int, default=2, help="DuckDB threads (default 2)")
     parser.add_argument("--scratch-dir", type=Path,
@@ -229,6 +273,7 @@ def main():
     args = parser.parse_args()
     map_dois(args.dois, args.output, snapshot_files(), file_batch_size=args.file_batch_size,
              study_batch_rows=args.study_batch_rows,
+             partitions_per_pass=args.partitions_per_pass,
              partitions=args.partitions, memory_limit=args.memory_limit, threads=args.threads,
              scratch_dir=args.scratch_dir)
 

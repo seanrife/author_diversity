@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -12,6 +13,16 @@ from src.map_openalex_dois import OUTPUT_SCHEMA, SNAPSHOT_DATE, map_dois
 
 
 class MapOpenAlexDoisTest(unittest.TestCase):
+    def test_failed_works_read_cleans_up_scratch_and_partial_output(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            study = root / "doi_list.parquet"
+            pq.write_table(pa.table({"doi": ["10.1234/example"]}), study)
+            with self.assertRaisesRegex(duckdb.IOException, "No files found"):
+                map_dois(study, root / "mapping.parquet", [str(root / "missing.parquet")],
+                         partitions=1, partitions_per_pass=1, threads=1)
+            self.assertEqual(set(root.iterdir()), {study})
+
     def test_matches_across_batches(self):
         ambiguous = "10.1234/ambiguous"
         unique = "10.1234/unique"
@@ -39,7 +50,7 @@ class MapOpenAlexDoisTest(unittest.TestCase):
             }), second)
 
             map_dois(study, output, [str(first), str(second)], file_batch_size=1, study_batch_rows=2,
-                     partitions=8, memory_limit="256MB", threads=1)
+                     partitions=8, partitions_per_pass=2, memory_limit="256MB", threads=1)
             result = pq.read_table(output)
             self.assertEqual(result.schema.metadata[b"openalex_snapshot_date"],
                              SNAPSHOT_DATE.encode())
