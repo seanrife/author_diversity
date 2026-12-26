@@ -28,6 +28,7 @@ Prioritize errors that could silently change the findings. Keep tests simple eno
 ## Repository workflow
 
 - The project developer owns decisions about which libraries to use, how to organize the project and where code belongs, and how the workflow is sequenced. Follow established decisions. When in doubt, ask the developer before choosing or changing an approach.
+- Get the project developer's permission before creating any new code file in the repository. Temporary files needed for one-off analyses are exempt and must be cleaned up afterward.
 - Use the existing DOI list in `outputs/doi_list.parquet` when it covers the study sample. Check the schema before writing joins.
 - Retrieve and process OpenAlex data in batches. Limit peak disk usage by accounting for the output, temporary files, and any on-disk spill that can coexist during a run. Release intermediate files as soon as they are no longer needed.
 - Have every script clean up the temporary files and directories it creates on completion or failure. Preserve inputs and completed outputs.
