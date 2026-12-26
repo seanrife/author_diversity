@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
 
 import pyarrow as pa
@@ -26,7 +27,6 @@ class AuthorDataDoiListTest(unittest.TestCase):
             ("10.1234/wrong-shape", '{"given": "Ada"}'),
             ("10.1234/complete", '[{"given": "Ada B."}, {"given": "Li"}, {"given": "明"}]'),
             ("10.1234/complete-first", '[{"given": " ", "first": "John"}]'),
-            ("10.1234/compact", '[{"given": "JR"}]'),
             (" HTTPS://DOI.ORG/10.1234/EMPTY ", '[{"given": "J"}]'),
             (None, "[]"),
         ]
@@ -45,3 +45,18 @@ class AuthorDataDoiListTest(unittest.TestCase):
 
         self.assertTrue(result.schema.equals(DOI_SCHEMA))
         self.assertCountEqual(result["doi"].to_pylist(), expected)
+
+    def test_initials_with_extra_punctuation_or_two_uppercase_letters(self):
+        flagged = ["V .A.", "C.J.. J.", "S..", "L . G.", "DW", "MD", "LI"]
+        kept = ["Ada B.", "Li", "JOHN", "JRW", "明"]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "citations.parquet"
+            output = root / "dois.parquet"
+            dois = [f"10.1234/{index}" for index in range(len(flagged) + len(kept))]
+            pq.write_table(pa.table({
+                "doi": dois,
+                "authors": [json.dumps([{"given": name}]) for name in flagged + kept],
+            }), source)
+            export_dois(source, output, batch_rows=3)
+            self.assertCountEqual(pq.read_table(output)["doi"].to_pylist(), dois[:len(flagged)])

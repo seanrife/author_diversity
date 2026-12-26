@@ -18,10 +18,16 @@ import pyarrow.parquet as pq
 DOI_SCHEMA = pa.schema([("doi", pa.string())])
 PARTITIONS = 32
 
-# A single cased letter or a sequence separated by periods, spaces or hyphens
-# is treated as initials. Keep unpunctuated multi-letter names and single
-# characters in uncased scripts, which can be complete given names.
-INITIALS = r"[\p{Lu}\p{Ll}\p{Lt}]\p{M}*(?:(?:\.[\s\p{Z}\-‐‑–]*|[\s\p{Z}\-‐‑–]+)[\p{Lu}\p{Ll}\p{Lt}]\p{M}*)*\.?"
+# Accept extra periods and whitespace around initials (for example, V .A.
+# and C.J.. J.). Treat two adjacent uppercase letters as possible initials
+# for retrieval, even though some are complete names written in uppercase.
+CASED_LETTER = r"[\p{Lu}\p{Ll}\p{Lt}]\p{M}*"
+INITIAL_SEPARATOR = r"[.\s\p{Z}\-‐‑–]+"
+TRAILING_PERIODS = r"(?:[\s\p{Z}]*\.)*"
+INITIALS = (
+    rf"(?:{CASED_LETTER}(?:{INITIAL_SEPARATOR}{CASED_LETTER})*"
+    rf"|(?:\p{{Lu}}\p{{M}}*){{2}}){TRAILING_PERIODS}"
+)
 
 
 def stage_candidates(db, source, scratch, batch_rows):
