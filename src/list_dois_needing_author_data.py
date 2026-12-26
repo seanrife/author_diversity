@@ -14,6 +14,11 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+if __package__:
+    from .lib import doi, duckdb_batches
+else:
+    from lib import doi, duckdb_batches
+
 
 DOI_SCHEMA = pa.schema([("doi", pa.string())])
 PARTITIONS = 32
@@ -32,15 +37,12 @@ INITIALS = (
 
 def stage_candidates(db, source, scratch, batch_rows):
     """Classify batches and stage only the DOI for records needing enrichment."""
+    doi.register_doi_macros(db, PARTITIONS)
     db.execute("SET VARIABLE initials_pattern = ?", [INITIALS])
     db.execute(r"""
         CREATE TEMP MACRO nonblank(value) AS nullif(regexp_replace(
             value, '^[\s\p{Z}]+|[\s\p{Z}]+$', '', 'g'
         ), '');
-        CREATE TEMP MACRO normalized_doi(value) AS nullif(
-            trim(regexp_replace(lower(trim(value)), '^(https?://(dx\.)?doi\.org/|doi:)', '')),
-            ''
-        );
         CREATE TEMP MACRO name_text(value) AS CASE
             WHEN json_type(value) = 'VARCHAR' THEN nonblank(json_extract_string(value, '$'))
         END;
@@ -53,7 +55,7 @@ def stage_candidates(db, source, scratch, batch_rows):
             db.execute("""
                 CREATE TEMP TABLE classified AS
                 WITH parsed AS (
-                    SELECT normalized_doi(doi) AS doi, nonblank(authors) AS raw,
+                    SELECT normalize_doi(doi) AS doi, nonblank(authors) AS raw,
                            try_cast(authors AS JSON) AS byline
                     FROM citations_batch
                 ), names AS (
@@ -85,9 +87,9 @@ def stage_candidates(db, source, scratch, batch_rows):
             SELECT count(*) FROM classified WHERE reason <> 'complete' AND doi IS NULL
         """).fetchall()[0][0]
         counts["missing_doi"] += missing_doi
-        staged, = db.execute(f"""
+        staged, = db.execute("""
             COPY (
-                SELECT doi, hash(doi) % {PARTITIONS} AS bucket
+                SELECT doi, doi_bucket(doi) AS bucket
                 FROM classified WHERE reason <> 'complete' AND doi IS NOT NULL
             ) TO $path (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket), APPEND)
         """, {"path": str(scratch)}).fetchall()[0]
@@ -121,12 +123,7 @@ def export_dois(source_path, output, *, batch_rows=1_000_000):
                 raise ValueError(f"Expected a string {column} column")
         scratch = Path(directory) / "candidates"
         partial = Path(directory) / "dois.parquet"
-        db.execute("SET threads = 4")
-        db.execute("SET memory_limit = '4GB'")
-        db.execute("SET temp_directory = ?", [str(Path(directory) / "spill")])
-        db.execute("SET max_temp_directory_size = '1GB'")
-        db.execute("SET preserve_insertion_order = false")
-        db.execute("SET partitioned_write_flush_threshold = 32768")
+        duckdb_batches.configure_connection(db, Path(directory), memory_limit="4GB", threads=4)
         print(f"Scanning {source_path} for incomplete author data.", flush=True)
         counts = stage_candidates(db, source, scratch, batch_rows)
 
