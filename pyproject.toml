@@ -10,6 +10,7 @@ packages = [{include = "author_diversity"}]
 python = ">=3.12,<4.0"
 pyarrow = "^27.0.0"
 duckdb = "2.0.1"
+nomquamgender = "0.1.4"
 
 
 [build-system]
