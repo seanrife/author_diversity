@@ -1,8 +1,8 @@
 """Build orcids.parquet from citation and OpenAlex name observations.
 
 Both inputs are processed in batches. Keep name variants and their sources.
-An OpenAlex name stays unsplit unless a citation surname provides a unique
-boundary and the OpenAlex identity evidence supports using it.
+Split eligible OpenAlex names using citation surnames from the same ORCID
+when available. Record the parsing rule alongside the full name.
 """
 
 import argparse
@@ -14,9 +14,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 if __package__:
-    from .lib import duckdb_batches
+    from .lib import duckdb_batches, names
+    from .lib.names import NameSplit, split_author_name
 else:
-    from lib import duckdb_batches
+    from lib import duckdb_batches, names
+    from lib.names import NameSplit, split_author_name
 
 
 PARTITIONS = 32
@@ -29,35 +31,21 @@ OUTPUT_SCHEMA = pa.schema([
     ("name_source", pa.string()),
     ("orcid_disagreement", pa.bool_()),
     ("byline_compatible", pa.bool_()),
+    ("name_split_rule", pa.string()),
 ])
 OPENALEX_COLUMNS = ["raw_author_name", "raw_orcid", "author_display_name", "author_orcid"]
+SPLIT_SCHEMA = pa.schema([
+    ("observation_id", pa.int64()),
+    ("given", pa.string()),
+    ("surname", pa.string()),
+    ("name_split_rule", pa.string()),
+])
 
 
 def register_name_macros(db):
     """Normalize name whitespace and recognize valid ORCID strings."""
     db.execute("SET VARIABLE orcid_partitions = ?", [PARTITIONS])
-    db.execute(r"""
-        CREATE TEMP MACRO tidy_text(value) AS
-            nullif(trim(regexp_replace(nfc_normalize(value), '[\s\p{Z}]+', ' ', 'g')), '');
-        CREATE TEMP MACRO clean_text(value) AS CASE WHEN json_type(value) = 'VARCHAR' THEN
-            tidy_text(json_extract_string(value, '$'))
-        END;
-        CREATE TEMP MACRO orcid_digits(value) AS CASE
-            WHEN regexp_full_match(value, '[0-9]{15}[0-9X]|([0-9]{4}-){3}[0-9]{3}[0-9X]')
-            THEN replace(value, '-', '')
-        END;
-        CREATE TEMP MACRO orcid_text(value) AS
-            regexp_replace(upper(tidy_text(value)), '^HTTPS?://ORCID\.ORG/', '');
-        -- ISO 7064 MOD 11-2. Accumulate the first 15 digits, then check the
-        -- final character. https://support.orcid.org/hc/en-us/articles/360006897674
-        CREATE TEMP MACRO valid_checksum(digits) AS
-            (12 - list_reduce(range(1, 16), lambda total, i:
-                (total + cast(digits[i] AS BIGINT)) * 2, 0) % 11) % 11
-            = CASE WHEN digits[16] = 'X' THEN 10 ELSE cast(digits[16] AS BIGINT) END;
-        CREATE TEMP MACRO formatted_orcid(digits) AS
-            substr(digits, 1, 4) || '-' || substr(digits, 5, 4) || '-' ||
-            substr(digits, 9, 4) || '-' || substr(digits, 13, 4);
-    """)
+    names.register_name_macros(db)
 
 
 def stage_citation_names(db, citations, scratch, batch_rows, output_directory):
@@ -154,10 +142,66 @@ def stage_openalex_names(db, works, scratch, batch_rows, output_directory):
     return staged
 
 
+def split_openalex_name(full_name, citation_surnames):
+    """Use a unique split consistent with a citation surname when one is available."""
+    if not citation_surnames:
+        return split_author_name(full_name)
+    if len(citation_surnames) == 1:
+        return split_author_name(full_name, known_family=citation_surnames[0])
+
+    matches = set()
+    for surname in citation_surnames:
+        split = split_author_name(full_name, known_family=surname)
+        if split.rule in {"ambiguous", "missing", "unsupported"}:
+            return split
+        if split.family is not None:
+            matches.add(split)
+
+    if len(matches) > 1:
+        return NameSplit(None, None, "ambiguous")
+    if matches:
+        return matches.pop()
+    return NameSplit(None, None, "family_mismatch")
+
+
+def stage_name_splits(db, path, output_directory):
+    """Stream one partition through the Python parser and save its split results."""
+    with (
+        db.sql("""
+            WITH citation_surnames AS (
+                SELECT digits, list(DISTINCT surname) AS surnames
+                FROM observations
+                WHERE name_source = 'citations' AND surname IS NOT NULL
+                GROUP BY digits
+            )
+            SELECT o.observation_id, o.full_name, s.surnames
+            FROM observations o LEFT JOIN citation_surnames s USING (digits)
+            WHERE valid_checksum(o.digits) AND NOT o.orcid_disagreement
+              AND (o.name_source = 'openalex_raw' OR
+                   (o.name_source = 'openalex_profile' AND o.byline_compatible))
+        """).to_arrow_reader(65_536) as reader,
+        pq.ParquetWriter(path, SPLIT_SCHEMA, compression="zstd") as writer,
+    ):
+        for batch in reader:
+            duckdb_batches.check_disk_space(output_directory)
+            splits = [
+                split_openalex_name(name, surnames)
+                for name, surnames in zip(batch.column(1).to_pylist(), batch.column(2).to_pylist())
+            ]
+            writer.write_batch(pa.RecordBatch.from_arrays([
+                batch.column(0),
+                pa.array([split.given for split in splits], type=pa.string()),
+                pa.array([split.family for split in splits], type=pa.string()),
+                pa.array([split.rule for split in splits], type=pa.string()),
+            ], schema=SPLIT_SCHEMA))
+
+
 def write_combined_names(db, scratch, writer, output_directory):
     """Write distinct observations and recompute conflicts on structured fields."""
     written = orcids = conflicts = invalid = 0
-    for bucket in sorted(scratch.glob("bucket=*")):
+    buckets = sorted(scratch.glob("bucket=*"))
+    for index, bucket in enumerate(buckets, start=1):
+        print(f"Resolving ORCID names in partition {index} of {len(buckets)}.", flush=True)
         duckdb_batches.check_disk_space(output_directory)
         paths = sorted(bucket.glob("*.parquet"))
         db.execute("""
@@ -171,43 +215,25 @@ def write_combined_names(db, scratch, writer, output_directory):
                          orcid_disagreement, byline_compatible
             ) observed
         """, [[str(path) for path in paths]])
-        invalid += db.execute("""
-            SELECT count(DISTINCT digits) FROM observations WHERE NOT valid_checksum(digits)
-        """).fetchall()[0][0]
+        [(expected, invalid_ids)] = db.execute("""
+            SELECT countif(valid), count(DISTINCT digits) FILTER (WHERE NOT valid)
+            FROM (SELECT digits, valid_checksum(digits) AS valid FROM observations)
+        """).fetchall()
+        invalid += invalid_ids
 
-        # A surname from the same ORCID may anchor either "given surname"
-        # or "surname, given". Multiple possible boundaries leave the name
-        # unsplit. Disagreeing IDs and incompatible profiles only supply
-        # full-name evidence.
+        # Keep just one partition of parse results on disk. The source rows
+        # retain their full names even when the identity checks skip parsing.
+        splits_path = bucket / "name_splits.parquet"
+        stage_name_splits(db, splits_path, output_directory)
         db.execute("""
             CREATE TEMP TABLE resolved AS
-            WITH citation_surnames AS (
-                SELECT digits, lower(tidy_text(surname)) AS surname_key, min(surname) AS surname
-                FROM observations WHERE name_source = 'citations' AND surname IS NOT NULL
-                GROUP BY digits, surname_key
-            ), splits AS (
-                SELECT o.observation_id, s.surname, CASE
-                    WHEN starts_with(lower(o.full_name), s.surname_key || ',')
-                        THEN trim(substr(o.full_name, length(s.surname_key) + 2))
-                    WHEN ends_with(lower(o.full_name), ' ' || s.surname_key)
-                        THEN trim(left(o.full_name, length(o.full_name) - length(s.surname_key) - 1))
-                END AS given
-                FROM observations o JOIN citation_surnames s USING (digits)
-                WHERE NOT o.orcid_disagreement
-                  AND (o.name_source = 'openalex_raw' OR
-                       (o.name_source = 'openalex_profile' AND o.byline_compatible))
-            ), unique_splits AS (
-                SELECT observation_id, min(given) AS given, min(surname) AS surname
-                FROM splits
-                WHERE given <> '' AND NOT contains(given, ',')
-                GROUP BY observation_id HAVING count(*) = 1
-            )
             SELECT o.digits, coalesce(o.given, s.given) AS given,
                    coalesce(o.surname, s.surname) AS surname, o.full_name, o.name_source,
-                   o.orcid_disagreement, o.byline_compatible
-            FROM observations o LEFT JOIN unique_splits s USING (observation_id)
+                   o.orcid_disagreement, o.byline_compatible, s.name_split_rule
+            FROM observations o LEFT JOIN read_parquet(?) s USING (observation_id)
             WHERE valid_checksum(o.digits)
-        """)
+        """, [str(splits_path)])
+        splits_path.unlink()
         db.execute("""
             CREATE TEMP TABLE name_status AS
             SELECT digits,
@@ -222,11 +248,11 @@ def write_combined_names(db, scratch, writer, output_directory):
         """).fetchall()[0]
         orcids += distinct_count
         conflicts += conflict_count
-        expected, = db.execute("SELECT count(*) FROM resolved").fetchall()[0]
         bucket_rows = 0
         with db.sql("""
             SELECT formatted_orcid(digits) AS orcid, r.given, r.surname, s.name_conflict,
-                   r.full_name, r.name_source, r.orcid_disagreement, r.byline_compatible
+                   r.full_name, r.name_source, r.orcid_disagreement, r.byline_compatible,
+                   r.name_split_rule
             FROM resolved r JOIN name_status s USING (digits)
         """).to_arrow_reader(65_536) as reader:
             for batch in reader:
@@ -234,7 +260,7 @@ def write_combined_names(db, scratch, writer, output_directory):
                 writer.write_batch(batch)
                 bucket_rows += batch.num_rows
         if bucket_rows != expected:
-            raise ValueError("Written name rows do not match the combined observations")
+            raise ValueError("Written name rows do not match the valid input observations")
         written += bucket_rows
         for table in ("name_status", "resolved", "observations"):
             db.execute(f"DROP TABLE {table}")
@@ -275,6 +301,10 @@ def extract_orcids(
             "openalex_input": str(openalex_path),
             "openalex_author_rows": str(works.metadata.num_rows),
             "name_conflict_rule": "Distinct nonblank structured fields after NFC, whitespace and case normalization",
+            "name_split_rule": (
+                "Result of split_author_name for eligible OpenAlex observations. "
+                "Null for citation rows and observations excluded by OpenAlex identity checks."
+            ),
             "row_grain": "Distinct name and source observations per ORCID",
         }
         snapshot_date = (works.schema_arrow.metadata or {}).get(b"openalex_snapshot_date")
