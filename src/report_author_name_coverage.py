@@ -17,20 +17,13 @@ import pyarrow.parquet as pq
 
 if __package__:
     from .lib import doi, duckdb_batches
+    from .lib.names import INITIALS
 else:
     from lib import doi, duckdb_batches
+    from lib.names import INITIALS
 
 
 PARTITIONS = 128
-# Match the initials rule used for the DOI enrichment list. Two uppercase
-# letters are treated as possible initials, including complete names like LI.
-CASED_LETTER = r"[\p{Lu}\p{Ll}\p{Lt}]\p{M}*"
-INITIAL_SEPARATOR = r"[.\s\p{Z}\-‐‑–]+"
-TRAILING_PERIODS = r"(?:[\s\p{Z}]*\.)*"
-INITIALS = (
-    rf"(?:{CASED_LETTER}(?:{INITIAL_SEPARATOR}{CASED_LETTER})*"
-    rf"|(?:\p{{Lu}}\p{{M}}*){{2}}){TRAILING_PERIODS}"
-)
 
 
 def stage_statuses(db, source, scratch, batch_rows):
