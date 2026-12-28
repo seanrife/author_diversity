@@ -4,6 +4,43 @@ import re
 from typing import Literal, NamedTuple
 from unicodedata import category, normalize
 
+# Accept extra periods and whitespace around initials (for example, V .A.
+# and C.J.. J.). Treat two adjacent uppercase letters as possible initials
+# for retrieval, even though some are complete names written in uppercase.
+CASED_LETTER = r"[\p{Lu}\p{Ll}\p{Lt}]\p{M}*"
+INITIAL_SEPARATOR = r"[.\s\p{Z}\-‐‑–]+"
+TRAILING_PERIODS = r"(?:[\s\p{Z}]*\.)*"
+INITIALS = (
+    rf"(?:{CASED_LETTER}(?:{INITIAL_SEPARATOR}{CASED_LETTER})*"
+    rf"|(?:\p{{Lu}}\p{{M}}*){{2}}){TRAILING_PERIODS}"
+)
+
+
+def register_name_macros(db):
+    """Share DuckDB text cleaning and ORCID validation across the two exports."""
+    db.execute(r"""
+        CREATE TEMP MACRO tidy_text(value) AS
+            nullif(trim(regexp_replace(nfc_normalize(value), '[\s\p{Z}]+', ' ', 'g')), '');
+        CREATE TEMP MACRO clean_text(value) AS CASE WHEN json_type(value) = 'VARCHAR' THEN
+            tidy_text(json_extract_string(value, '$'))
+        END;
+        CREATE TEMP MACRO orcid_digits(value) AS CASE
+            WHEN regexp_full_match(value, '[0-9]{15}[0-9X]|([0-9]{4}-){3}[0-9]{3}[0-9X]')
+            THEN replace(value, '-', '')
+        END;
+        CREATE TEMP MACRO orcid_text(value) AS
+            regexp_replace(upper(tidy_text(value)), '^HTTPS?://ORCID\.ORG/', '');
+        -- ISO 7064 MOD 11-2. Accumulate the first 15 digits, then check the
+        -- final character. https://support.orcid.org/hc/en-us/articles/360006897674
+        CREATE TEMP MACRO valid_checksum(digits) AS
+            (12 - list_reduce(range(1, 16), lambda total, i:
+                (total + cast(digits[i] AS BIGINT)) * 2, 0) % 11) % 11
+            = CASE WHEN digits[16] = 'X' THEN 10 ELSE cast(digits[16] AS BIGINT) END;
+        CREATE TEMP MACRO formatted_orcid(digits) AS
+            substr(digits, 1, 4) || '-' || substr(digits, 5, 4) || '-' ||
+            substr(digits, 9, 4) || '-' || substr(digits, 13, 4);
+    """)
+
 
 class NameSplit(NamedTuple):
     """Both name fields are None when the rule could not establish a split."""

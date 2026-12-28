@@ -1,8 +1,16 @@
 """Hand-checked bylines, including formats sampled from the OpenAlex export."""
 
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from src.extract_orcids import OUTPUT_SCHEMA, extract_orcids
 from src.lib.names import NameSplit, split_author_name
+from src.merge_authors import Candidate, merge_authors, merge_byline, resolve_position
 
 
 class AuthorNameTest(unittest.TestCase):
@@ -148,3 +156,155 @@ class AuthorNameTest(unittest.TestCase):
         for text in ("J. Smith; M. Jones", "A, B, C", "A. Smith (123)", "a@example.com",
                      "D. Nolib\uFFFD", "K. Chukavina*"):
             self.assertEqual(split_author_name(text), (None, None, "unsupported"))
+
+    def test_orcid_export_uses_the_name_splitter_after_identity_checks(self):
+        citation_id = "0000-0002-9193-0777"
+        openalex_id = "0000-0002-1825-0097"
+        other_id = "0000-0001-5109-3700"
+        with TemporaryDirectory() as directory:
+            source = Path(directory)
+            citations = source / "citations.parquet"
+            openalex = source / "openalex_authors.parquet"
+            output = source / "orcids.parquet"
+            pq.write_table(pa.table({"authors": [json.dumps([{
+                "orcid": citation_id, "given": "Ada", "family": "Lovelace",
+            }])]}), citations)
+            pq.write_table(pa.table({
+                "raw_author_name": [
+                    "Lovelace Ada", "Rife, Sean", "Sean Rife", "Sean Rife", "Grace Brewster Hopper",
+                ],
+                "raw_orcid": [citation_id, openalex_id, openalex_id, openalex_id, other_id],
+                "author_display_name": ["Lovelace Ada", "Sean Rife", "Jane Roe", "Sean Rife", None],
+                "author_orcid": [citation_id, openalex_id, openalex_id, other_id, None],
+            }), openalex)
+            extract_orcids(citations, openalex, output, batch_rows=2, threads=1)
+            table = pq.read_table(output)
+            self.assertEqual(set(source.iterdir()), {citations, openalex, output})
+
+        self.assertEqual(table.schema.remove_metadata(), OUTPUT_SCHEMA)
+        self.assertEqual(table.num_rows, 10)
+        rows = {
+            (row["orcid"], row["name_source"], row["full_name"], row["orcid_disagreement"]): row
+            for row in table.to_pylist()
+        }
+
+        def check_split(orcid, source, full_name, disagrees, expected):
+            row = rows[orcid, source, full_name, disagrees]
+            self.assertEqual((row["given"], row["surname"], row["name_split_rule"]), expected)
+
+        check_split(citation_id, "citations", None, False, ("Ada", "Lovelace", None))
+        check_split(citation_id, "openalex_raw", "Lovelace Ada", False,
+                    ("Ada", "Lovelace", "known_family_family_first"))
+        check_split(citation_id, "openalex_profile", "Lovelace Ada", False,
+                    ("Ada", "Lovelace", "known_family_family_first"))
+        check_split(openalex_id, "openalex_raw", "Rife, Sean", False,
+                    ("Sean", "Rife", "comma_family_first"))
+        check_split(openalex_id, "openalex_raw", "Sean Rife", False,
+                    ("Sean", "Rife", "two_word_given_first"))
+        check_split(openalex_id, "openalex_profile", "Jane Roe", False, (None, None, None))
+        check_split(openalex_id, "openalex_raw", "Sean Rife", True, (None, None, None))
+        check_split(other_id, "openalex_profile", "Sean Rife", True, (None, None, None))
+        check_split(other_id, "openalex_raw", "Grace Brewster Hopper", False,
+                    (None, None, "ambiguous"))
+
+
+class AuthorMergeTest(unittest.TestCase):
+    def test_shared_initials_do_not_transfer_a_conflicting_profile_id(self):
+        citation = {"given": "Jane", "family": "Doe", "id": None}
+        row = {"raw_name": "J. Doe", "profile_name": "John Doe",
+               "raw_id": None, "profile_id": "0000-0002-1825-0097"}
+        [(position, rule, resolved)] = merge_byline([citation], [row], {})
+        self.assertEqual((position, rule), (1, "unique_name"))
+        self.assertEqual(resolved[:3], ("Jane", "Doe", None))
+        self.assertTrue(resolved[-1])
+
+    def test_reordered_bylines_do_not_resolve_repeated_initials_by_position(self):
+        citations = [{"given": "J.", "family": "Smith", "id": None},
+                     {"given": "A.", "family": "Lovelace", "id": None},
+                     {"given": "J.", "family": "Smith", "id": None}]
+        byline = [{"raw_name": name, "profile_name": None, "raw_id": None, "profile_id": None}
+                  for name in ["Ada Lovelace", "John Smith", "Jane Smith"]]
+        entries = list(merge_byline(citations, byline, {}))
+        self.assertEqual([(pos, rule, name[0]) for pos, rule, name in entries],
+                         [(1, "ambiguous", "J."), (2, "unique_name", "Ada"),
+                          (3, "ambiguous", "J.")])
+
+    def test_orcid_alternatives_depend_on_the_publication_name(self):
+        identifier = "0000-0002-1825-0097"
+        lookup = {identifier: [
+            Candidate("John Paul", "Smith", "orcid.citations"),
+            Candidate("Jane Marie", "Smith", "orcid.citations"),
+            Candidate("John Peter", "Smith", "orcid.openalex_profile"),
+        ]}
+        citation = {"given": "J.P.", "family": "Smith", "id": identifier}
+        resolved = resolve_position(citation, None, lookup)
+        self.assertEqual(resolved, ("John Paul", "Smith", identifier, "orcid.citations",
+                                    "citations", "citations", True))
+        citation["given"] = "J."
+        tied = resolve_position(citation, None, lookup)
+        self.assertEqual(tied[0], "J.")
+        self.assertTrue(tied[-1])
+
+    def test_merge_preserves_author_positions_and_separate_sources(self):
+        identifier = "0000-0002-1825-0097"
+        other = "0000-0002-9193-0777"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            citations = root / "citations.parquet"
+            openalex = root / "openalex_authors.parquet"
+            orcids = root / "orcids.parquet"
+            output = root / "authors.parquet"
+            pq.write_table(pa.table({
+                "doi": ["https://doi.org/10.1/ABC", "10.1/abc", "10.1/empty", "10.1/cite",
+                        "10.1/lookup", "10.1/neither"],
+                "authors": [
+                    json.dumps([{"given": "S.", "family": "Rife"},
+                                {"given": "A", "family": "Lovelace", "orcid": identifier}]),
+                    "[]", None, '[{"first":"DW","last":"Li"},{}]',
+                    json.dumps([{"given": "G.", "family": "Hopper", "orcid": other}]), "[]",
+                ],
+            }), citations)
+            pq.write_table(pa.table({
+                "doi": ["10.1/abc", "10.1/abc", "10.1/empty", "10.1/extra"],
+                "author_position": [1, 2, 1, 1],
+                "raw_author_name": ["Ada Lovelace", "S. Rife", "Rife, Sean", "Extra Person"],
+                "author_display_name": ["Alan Turing", "Sean Rife", "Jane Doe", "Extra Person"],
+                "raw_orcid": [identifier, None, None, None],
+                "author_orcid": [other, None, other, None],
+            }), openalex)
+            pq.write_table(pa.table({
+                "orcid": [other, other, other],
+                "given": ["Grace", "Gloria", "George"],
+                "surname": ["Hopper", "Wong", "Hopper"],
+                "name_source": ["citations", "citations", "openalex_profile"],
+                "orcid_disagreement": [False, False, False],
+                "byline_compatible": [None, None, False],
+            }), orcids)
+            merge_authors(citations, openalex, orcids, output, partitions=3,
+                          partitions_per_pass=1, threads=1)
+            result = pq.read_table(output)
+            self.assertEqual(set(root.iterdir()), {citations, openalex, orcids, output})
+            with self.assertRaises(FileExistsError):
+                merge_authors(citations, openalex, orcids, output)
+
+        rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
+        self.assertEqual(result.num_rows, 6)
+        self.assertEqual(len(rows), 6)
+        first = rows["10.1/abc", 1]
+        self.assertEqual((first["given"], first["family"]), ("Sean", "Rife"))
+        self.assertTrue(first["given_source"].startswith("openalex_profile."))
+        self.assertEqual(first["family_source"], "citations")
+        self.assertEqual(first["match_rule"], "unique_name")
+        second = rows["10.1/abc", 2]
+        self.assertEqual((second["given"], second["orcid"]), ("Ada", identifier))
+        self.assertEqual(second["match_rule"], "orcid")
+        self.assertTrue(second["conflict"])
+        recovered = rows["10.1/empty", 1]
+        self.assertEqual((recovered["given"], recovered["family"]), ("Sean", "Rife"))
+        self.assertIsNone(recovered["orcid"])
+        self.assertTrue(recovered["conflict"])
+        self.assertFalse(rows["10.1/cite", 1]["name_complete"])
+        self.assertIsNone(rows["10.1/cite", 2]["given"])
+        self.assertEqual(rows["10.1/lookup", 1]["given"], "Grace")
+        self.assertTrue(rows["10.1/lookup", 1]["name_complete"])
+        self.assertTrue(pa.types.is_boolean(result.schema.field("name_complete").type))
