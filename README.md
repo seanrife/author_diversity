@@ -38,12 +38,18 @@ poetry run python src/report_author_name_coverage.py
 poetry run python src/list_dois_needing_author_data.py
 poetry run python src/fetch_openalex_authors.py
 poetry run python src/extract_orcids.py
+poetry run python src/merge_authors.py
 ```
 
 1. [Report author-name coverage](src/report_author_name_coverage.py). Prints the percentages of distinct normalized DOIs with empty author fields and with missing or incomplete name data. The broader measure includes empty or unreadable bylines, missing or initials-only given names, and missing surnames.
 2. [Select DOIs for enrichment](src/list_dois_needing_author_data.py). Writes `outputs/dois_needing_author_data.parquet` for empty or unreadable bylines and bylines with at least one missing or initials-only given name. The initials rule also flags two uppercase letters as possible initials.
 3. [Fetch OpenAlex authorships](src/fetch_openalex_authors.py). Reads that DOI list and writes `outputs/openalex_authors.parquet` with one row per byline position for works with a unique OpenAlex match. It retains publication and profile names, the OpenAlex Author ID, and the corresponding ORCID fields.
-4. [Build the ORCID name lookup](src/extract_orcids.py). Combines citation and OpenAlex observations in `outputs/orcids.parquet`. It retains name variants and their sources, flags conflicts, and keeps OpenAlex full names when there is no reliable given-name and surname split.
+4. [Build the ORCID name lookup](src/extract_orcids.py). Combines citation and OpenAlex observations in `outputs/orcids.parquet`. It uses `split_author_name()` for eligible OpenAlex observations and records the result in `name_split_rule`. The export retains full names, name variants, sources, and conflict flags.
+5. [Merge author names](src/merge_authors.py). Writes `outputs/authors.parquet` with one row per normalized citation DOI and one-based author position. Citation positions take precedence. Empty or unreadable bylines use OpenAlex positions. A DOI with no positions in either source contributes no rows. For duplicate citation DOIs the longest byline wins, with ties broken by the original JSON text.
+
+The merge matches by ORCID, then by a unique compatible name. It uses position only when the bylines have equal length, the other matches preserve order, and the position is undisputed. Publication names take precedence over profiles. Compatible observations can fill gaps or expand initials. Equally supported, conflicting ORCID expansions leave the original initials or missing value in place.
+
+The output records `given`, `family`, and `orcid` with a separate source for each, plus `match_rule`. A true `name_complete` means both name fields are present and the given name passes the coverage report's initials check. The separate `conflict` flag identifies competing names, identifiers, or ambiguous matches, including disagreements resolved by source priority.
 
 ### OpenAlex field and work-ID maps
 
