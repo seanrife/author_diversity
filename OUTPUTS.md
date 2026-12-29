@@ -2,7 +2,7 @@
 
 Start with [authors.parquet](#authorsparquet) for the names assigned to each paper. To measure how many papers still lack a byline, start with the study DOI list and keep papers with no matching author rows. A **byline** is the ordered list of authors credited on a paper.
 
-The default location for all seven files is `outputs/`. The row counts come from the local Parquet file metadata inspected on December 28, 2026. They describe that run and can change with the inputs. The Work ID map is documented from its writer because a local copy was unavailable.
+The default location for these files is `outputs/`. The row counts come from the local Parquet file metadata inspected on December 28, 2026. They describe that run and can change with the inputs. The Work ID map is documented from its writer because a local copy was unavailable.
 
 | File | What one row represents | Recorded rows |
 | --- | --- | ---: |
@@ -11,6 +11,8 @@ The default location for all seven files is `outputs/`. The row counts come from
 | [openalex_authors.parquet](#openalex_authorsparquet) | One position on a matched OpenAlex byline | 152,310,179 |
 | [orcids.parquet](#orcidsparquet) | One distinct name and source observation for an ORCID | 24,947,356 |
 | [authors.parquet](#authorsparquet) | One author position on the selected byline for a study DOI | 560,533,404 |
+| [author_gender.parquet](#author_genderparquet) | One eligible author position with a name-based gender estimate or abstention | 470,803,540 |
+| [author_ethnicity.parquet](#author_ethnicityparquet) | One eligible author position with a name-based ethnicity estimate or abstention | 470,803,540 |
 | [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet) | One input DOI row with its primary field, when resolved | 191,524,574 |
 | [doi_openalex_ids.parquet](#doi_openalex_idsparquet) | One input DOI row with its OpenAlex Work ID match or candidates | — |
 
@@ -203,6 +205,61 @@ Join `field_id` to the [field dictionary](inputs/openalex_fields.csv) for `field
 
 When both ID fields are null, there was no usable ID. Repeated Works rows with the same ID yield one unique ID here. The author extraction step skips a DOI with multiple Works rows even when those rows repeat the same ID.
 
+## author_gender.parquet
+
+[classify_author_gender.py](src/classify_author_gender.py) reads `authors.parquet` and keeps positions where `name_complete = true` and `conflict = false`. It passes `given`, which may include middle names or initials, to [nomquamgender](https://github.com/ianvanbuskirk/nomquamgender#annotate-names). The library transliterates and lowercases the input, looks up the full given-name string, and tries its first word if the full string is absent. The estimates describe associations in the library's reference data and do not establish anyone's gender identity.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `doi` | Text | Normalized DOI copied from `authors.parquet`. |
+| `author_position` | 64-bit integer | One-based author position copied from `authors.parquet`. Join on both `doi` and `author_position`. |
+| `gender_estimate` | Text | Name-based label. `gf` means gendered female and `gm` means gendered male. With the default cutoff, scores at or above 0.90 receive `gf` and scores at or below 0.10 receive `gm`. The label is null when the score falls between the cutoffs or no score is available. |
+| `p_gendered_female` | 64-bit float | The library's name-association score from 0 to 1. Higher values indicate a stronger association with the gendered-female category. The score is retained when the script abstains because it is too close to 0.50. Null when the library has no reference score. |
+| `name_used` | Text | Normalized spelling matched in the reference data. For example, a given value of `Julia M.` can match `julia`. Null when no score is available. |
+| `reference_sources` | 64-bit integer | Number of reference datasets that supplied information about `name_used`. Zero when there is no reference match. |
+| `reference_count` | 64-bit integer | Total empirical observations of `name_used` reported by those sources. Some datasets supply estimates without reporting observation counts, so a score can exist even when the count is zero. This count comes from the reference data rather than the study's author rows. |
+
+An eligible author with a null label still has an output row. A score of 0.50 indicates weak evidence for either label, while a null score indicates that the library supplied no estimate. When there is no reference match, both reference counts are zero. The counts describe the evidence available for the name rather than confidence about an individual author.
+
+## author_ethnicity.parquet
+
+[classify_author_ethnicity.py](src/classify_author_ethnicity.py) passes the `given` and `family` fields to Ethnicolr's [Wikipedia/Wikidata full-name model](https://appeler.github.io/ethnicolr/model_cards.html). One row is exported for each position with `name_complete = true` and `conflict = false`, including positions the model declines to score. The model's categories and probabilities describe name patterns in its reference data. The script applies no additional probability cutoff.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `doi` | Text | Normalized DOI copied from `authors.parquet`. |
+| `author_position` | 64-bit integer | One-based position copied from `authors.parquet`. Join on both keys. |
+| `ethnicity_estimate` | Text | Name category with the highest model probability, stored as the full Ethnicolr label, such as `Asian,GreaterEastAsian,Japanese`. The commas are part of a single label. Null when the model abstains. |
+| `predicted_probability` | 32-bit float | The probability, from 0 to 1, assigned to the category in `ethnicity_estimate`. Null when the model abstains. For example, 0.60 means the top category received 60% of the model's probability mass for that name. The local export records `legacy-unaudited` calibration status, so the value should be read as a model score rather than a validated probability of an individual author's ethnicity. |
+| `scored` | Boolean | True when Ethnicolr produced a usable distribution over the 13 categories. With the settings used for this export, every scored row also receives a label. |
+| `script_supported` | Boolean | True when the normalized name has letters and all of its letters are Latin. A supported name can still be unscored if its character features are absent from the model vocabulary. |
+| `abstained` | Boolean | True when Ethnicolr returned no label for an eligible position. The DOI and position stay in the file, with null label and probability. Positions excluded by the eligibility filter have no row. |
+| `abstention_reason` | Text | Reason Ethnicolr returned no label. Null for labeled rows. The table below lists the codes observed in the local export. |
+
+| Observed `abstention_reason` | Meaning | Recorded rows |
+| --- | --- | ---: |
+| `unsupported-script` | At least one letter in the normalized name is outside the Latin script. | 3,365,421 |
+| `no-letters` | The normalized name contains no letters. | 16,570 |
+| `out-of-vocabulary` | The name passes the script check, but the model recognizes none of its character features. | 15 |
+
+The inspected file has the eight columns above and 467,421,534 labeled rows. The script can also write the optional columns below with `--all-probabilities`. Each stores a 32-bit floating-point probability from 0 to 1, or null if the name was unscored. The label strings are Ethnicolr's original categories.
+
+| Optional field | Ethnicolr category |
+| --- | --- |
+| `p_eastasian` | `Asian,GreaterEastAsian,EastAsian` |
+| `p_japanese` | `Asian,GreaterEastAsian,Japanese` |
+| `p_indiansubcontinent` | `Asian,IndianSubContinent` |
+| `p_africans` | `GreaterAfrican,Africans` |
+| `p_muslim` | `GreaterAfrican,Muslim` |
+| `p_british` | `GreaterEuropean,British` |
+| `p_easteuropean` | `GreaterEuropean,EastEuropean` |
+| `p_jewish` | `GreaterEuropean,Jewish` |
+| `p_french` | `GreaterEuropean,WestEuropean,French` |
+| `p_germanic` | `GreaterEuropean,WestEuropean,Germanic` |
+| `p_hispanic` | `GreaterEuropean,WestEuropean,Hispanic` |
+| `p_italian` | `GreaterEuropean,WestEuropean,Italian` |
+| `p_nordic` | `GreaterEuropean,WestEuropean,Nordic` |
+
 ## File metadata and reproducibility
 
 Parquet stores file-level information in its footer. These values describe the whole export and are separate from the columns above. Paths reflect the machine and command used to create each file.
@@ -216,3 +273,5 @@ Parquet stores file-level information in its footer. These values describe the w
 | Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, and `conflict` describe position selection, the exact initials expression, and how to interpret the output. |
 | Field map | `doi_input` and `field_dictionary` identify inputs. `openalex_field_path` gives the source field. `row_grain` and `field_resolution` describe row retention and how competing codes are handled. |
 | Work ID map | `duckdb_version` records the DuckDB version used to build the map. |
+| Author gender | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the source, selection, and name field. `model` and `nomquamgender_version` identify the estimator and installed package version. `max_uncertainty` gives the cutoff on the smaller of the two category probabilities, and `classification_rule` records how the score maps to a label. |
+| Author ethnicity | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the input and selection. `model` and `ethnicolr_version` record the estimator and package version. When inference runs, the footer also records available `model_id`, `model_revision`, `reference_population`, and `calibration_status` values from Ethnicolr. `category_labels` lists the model labels and `probability_columns` maps any optional probability columns to them. |
