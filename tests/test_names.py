@@ -256,12 +256,13 @@ class AuthorMergeTest(unittest.TestCase):
             output = root / "authors.parquet"
             pq.write_table(pa.table({
                 "doi": ["https://doi.org/10.1/ABC", "10.1/abc", "10.1/empty", "10.1/cite",
-                        "10.1/lookup", "10.1/neither"],
+                        "10.1/lookup", "10.1/neither", "10.1/complete-citation"],
                 "authors": [
                     json.dumps([{"given": "S.", "family": "Rife"},
                                 {"given": "A", "family": "Lovelace", "orcid": identifier}]),
                     "[]", None, '[{"first":"DW","last":"Li"},{}]',
                     json.dumps([{"given": "G.", "family": "Hopper", "orcid": other}]), "[]",
+                    json.dumps([{"given": "Grace", "family": "Hopper", "orcid": other}]),
                 ],
             }), citations)
             pq.write_table(pa.table({
@@ -288,23 +289,38 @@ class AuthorMergeTest(unittest.TestCase):
                 merge_authors(citations, openalex, orcids, output)
 
         rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
-        self.assertEqual(result.num_rows, 6)
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(result.num_rows, 7)
+        self.assertEqual(len(rows), 7)
         first = rows["10.1/abc", 1]
         self.assertEqual((first["given"], first["family"]), ("Sean", "Rife"))
         self.assertTrue(first["given_source"].startswith("openalex_profile."))
         self.assertEqual(first["family_source"], "citations")
         self.assertEqual(first["match_rule"], "unique_name")
+        self.assertFalse(first["classification_blocked"])
         second = rows["10.1/abc", 2]
         self.assertEqual((second["given"], second["orcid"]), ("Ada", identifier))
         self.assertEqual(second["match_rule"], "orcid")
         self.assertTrue(second["conflict"])
+        self.assertTrue(second["classification_blocked"])
         recovered = rows["10.1/empty", 1]
         self.assertEqual((recovered["given"], recovered["family"]), ("Sean", "Rife"))
         self.assertIsNone(recovered["orcid"])
         self.assertTrue(recovered["conflict"])
+        self.assertTrue(recovered["classification_blocked"])
         self.assertFalse(rows["10.1/cite", 1]["name_complete"])
         self.assertIsNone(rows["10.1/cite", 2]["given"])
-        self.assertEqual(rows["10.1/lookup", 1]["given"], "Grace")
-        self.assertTrue(rows["10.1/lookup", 1]["name_complete"])
+        expanded = rows["10.1/lookup", 1]
+        self.assertEqual(expanded["given"], "Grace")
+        self.assertTrue(expanded["name_complete"])
+        self.assertTrue(expanded["conflict"])
+        self.assertTrue(expanded["classification_blocked"])
+        # The same ORCID disagreement is visible when the citation already
+        # gives the full name. Neither component needed the disputed lookup.
+        complete_citation = rows["10.1/complete-citation", 1]
+        self.assertEqual((complete_citation["given"], complete_citation["family"]), ("Grace", "Hopper"))
+        self.assertEqual((complete_citation["given_source"], complete_citation["family_source"]),
+                         ("citations", "citations"))
+        self.assertTrue(complete_citation["name_complete"])
+        self.assertTrue(complete_citation["conflict"])
+        self.assertFalse(complete_citation["classification_blocked"])
         self.assertTrue(pa.types.is_boolean(result.schema.field("name_complete").type))
