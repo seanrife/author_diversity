@@ -124,16 +124,17 @@ Unsuccessful attempts leave both parsed components null. `missing` means the inp
 | --- | --- | --- |
 | `doi` | Text | Normalized citation DOI shared by all positions on the paper. |
 | `author_position` | 64-bit integer | Position on the selected byline, starting at 1. An OpenAlex match may come from another position if the authors were reordered. |
-| `given` | Text | Selected given name, including available middle names or initials. Initials are retained when no supported expansion is available. Null if missing. |
-| `family` | Text | Selected family name, including any retained particles or multiple words. Null if unresolved. |
+| `given` | Text | Selected given name, including available middle names or initials. Initials are retained when no supported expansion is available. Null if missing or removed by the name quality screen. |
+| `family` | Text | Selected family name, including any retained particles or multiple words. Null if unresolved or removed by the name quality screen. |
 | `orcid` | Text | Selected, checksum-validated ORCID in hyphenated form. A valid citation ID takes precedence, followed by a usable raw OpenAlex ID and then a profile ID. Null if none is accepted. |
-| `name_complete` | Boolean | True when `family` is nonblank and `given` is present and goes beyond [initials](#dois_needing_author_dataparquet). The test can pass without an ORCID or with a conflict. |
+| `name_complete` | Boolean | True when both name components survive the name quality screen and `given` goes beyond [initials](#dois_needing_author_dataparquet). The test can pass without an ORCID or with a conflict. |
 | `given_source` | Text | [Source and parsing rule](#how-to-read-the-name-sources) for the selected `given` value. Null if `given` is missing. |
 | `family_source` | Text | [Source and parsing rule](#how-to-read-the-name-sources) for the selected `family` value. It may differ from `given_source`. Null if `family` is missing. |
 | `orcid_source` | Text | `citations`, `openalex_raw`, or `openalex_profile` identifies the field that supplied the ID. Null when the ID is missing. |
 | `match_rule` | Text | How this position was associated with an OpenAlex entry, or why it stands alone. The six values are listed below. |
 | `conflict` | Boolean | True when resolution encountered competing name or identifier evidence or an ambiguous position match. It stays true when source priority resolved the disagreement. False means the merge detected no such conflict, including cases with little evidence. |
 | `classification_blocked` | Boolean | True when `conflict` is true and the name is incomplete or at least one name component came from outside the citation byline. A complete name with both `given_source` and `family_source` equal to `citations` can be classified even when `conflict` is true. Classifiers also require `name_complete = true`. |
+| `name_quality_issue` | Text | `invalid_given`, `invalid_family`, or `invalid_given_and_family` when a malformed component was cleared. `non_person_byline` when both name fields were cleared because the selected byline matched an editorial or organization rule. Null when the screen removed no name data. |
 
 ### How to read `match_rule`
 
@@ -171,6 +172,8 @@ For labels beginning with `orcid.`, the part after the dot identifies the origin
 The merge starts with citation names and considers the publication byline before the profile. It fills gaps and expands compatible initials. Name comparisons ignore case, accents, and punctuation, allow omitted middle names, and check shared initials in order. For example, `J. P. Smith` can match `John Paul Smith` but conflicts with `Jane Marie Smith`.
 
 The merge then checks eligible ORCID observations against the evidence for this position. It prefers full given names over initials and publication observations over profile observations among otherwise comparable candidates. If equally preferred expansions disagree, the merge keeps the existing partial value. Repeated observations carry no extra votes.
+
+The merge screens the selected names from every source before assigning `name_complete`. It clears any component with no Unicode letters, a replacement character (`�`), obvious contact or markup text, or a literal placeholder such as `null`, `Unknown`, or `N/A`. It clears both components when the selected name matches an explicit non-person byline such as `The Publisher` or contains a group or institution indicator such as `consortium`, `study group`, or `association`. The rules accept letters from any writing system. The position, ORCID evidence, and conflict flag remain available for auditing. A cleared component has a null source.
 
 `orcids.name_conflict` compares structured spellings across an ID. `authors.conflict` records disagreement during resolution of a specific position. `authors.name_complete` measures how much of the name is present. For example, `J.` and `Jane` can trigger the lookup flag while yielding a compatible, complete name on the paper.
 
@@ -311,7 +314,7 @@ Parquet stores file-level information in its footer. These values describe the w
 | All three direct OpenAlex exports | `openalex_snapshot_date` gives the release date. `openalex_manifest` gives the URL of the file listing the Works snapshot parts. |
 | OpenAlex authors | `retrieved_at_utc` records when extraction began, `doi_input` identifies the requested DOI file, and `work_files_scanned_per_pass` counts snapshot files per pass. |
 | ORCID lookup | `citations_input` and `openalex_input` give input paths. `citation_rows` and `openalex_author_rows` give input sizes. `row_grain`, `name_conflict_rule`, and `name_split_rule` describe the unit of observation and name processing. `openalex_snapshot_date` is copied when available. |
-| Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, `conflict`, and `classification_blocked` describe position selection, name resolution, and which conflicts prevent classification. |
+| Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, `conflict`, `classification_blocked`, and `name_quality_issue` describe position selection, name screening, and which conflicts prevent classification. |
 | Field map | `doi_input` and `field_dictionary` identify inputs. `openalex_field_path` gives the source field. `row_grain` and `field_resolution` describe row retention and how competing codes are handled. |
 | Work ID map | `duckdb_version` records the DuckDB version used to build the map. |
 | Author gender | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the source, selection, and name field. `model` and `nomquamgender_version` identify the estimator and installed package version. `max_uncertainty` gives the cutoff on the smaller of the two category probabilities, and `classification_rule` records how the score maps to a label. |

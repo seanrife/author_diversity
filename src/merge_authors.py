@@ -11,6 +11,8 @@ Keep the evidence for given and family names separately because an expanded
 given name and a publication surname often come from different observations.
 Retain conflicts for review. A conflict blocks classification unless both
 components of a complete name came directly from the citation byline.
+Screen the selected names before measuring completeness. Clear malformed
+components and non-person names while retaining their byline positions.
 """
 
 import argparse
@@ -45,6 +47,7 @@ OUTPUT_SCHEMA = pa.schema([
     ("match_rule", pa.string()),
     ("conflict", pa.bool_()),
     ("classification_blocked", pa.bool_()),
+    ("name_quality_issue", pa.string()),
 ])
 
 
@@ -348,17 +351,43 @@ def merge_byline(citations, byline, lookup):
 
 
 def register_macros(db, partitions):
-    """Use the same DOI, ORCID and completeness definitions as the input scripts."""
+    """Register DOI, ORCID and name quality rules used by the merge."""
     doi.register_doi_macros(db, partitions)
     names.register_name_macros(db)
     db.execute("SET VARIABLE initials_pattern = ?", [names.INITIALS])
-    db.execute("""
+    # Use explicit non-person bylines and organization terms. Avoid
+    # restricting names to a script or treating common names such as Na
+    # as placeholders after a case conversion.
+    db.execute("SET VARIABLE nonperson_bylines = ?", [sorted(names.NONPERSON_BYLINES | {
+        "editorial board", "editorial staff", "et al", "the author", "the authors",
+        "the editor", "the publisher", "the publishers",
+    })])
+    db.execute(r"""
         CREATE TEMP MACRO checked_id(value) AS CASE
             WHEN value IS NOT NULL AND valid_checksum(value) THEN formatted_orcid(value)
         END;
         CREATE TEMP MACRO complete_name(first_name, last_name) AS (
             first_name IS NOT NULL AND last_name IS NOT NULL
             AND NOT regexp_full_match(first_name, getvariable('initials_pattern'))
+        );
+        CREATE TEMP MACRO invalid_name_component(value) AS (
+            value IS NOT NULL AND (
+                NOT regexp_matches(value, '\p{L}')
+                OR regexp_matches(lower(value), '[�@<>;|]|https?://|www\.')
+                OR trim(lower(value), ' .') IN (
+                    'anonymous', 'n/a', 'no author', 'not applicable', 'not available',
+                    'not provided', 'not specified', 'null', 'unavailable', 'unknown'
+                )
+            )
+        );
+        CREATE TEMP MACRO nonperson_byline(full_name) AS (
+            list_contains(getvariable('nonperson_bylines'), trim(lower(full_name), ' .'))
+            OR regexp_matches(
+                lower(full_name),
+                '(?:^|[^\p{L}\p{M}])(?:association|collaboration|consortium|department|'
+                || 'institute|research group|study group|task force|university|working group)'
+                || '(?:$|[^\p{L}\p{M}])'
+            )
         );
     """)
 
@@ -513,7 +542,7 @@ def stage_merged(db, path, lookup, disk_paths):
     """Stream the bylines needing Python comparisons into a temporary Parquet."""
     schema = pa.schema([
         field for field in OUTPUT_SCHEMA
-        if field.name not in ("name_complete", "classification_blocked")
+        if field.name not in ("name_complete", "classification_blocked", "name_quality_issue")
     ])
     records = db.execute("SELECT doi_key, cited, oa_authors FROM papers WHERE needs_merge")
     rows = []
@@ -564,8 +593,8 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
     if invalid:
         raise ValueError(f"Author positions do not reconcile for {invalid[0][0]}")
 
-    # Pass bylines that require neither OpenAlex nor ORCID enrichment
-    # directly through DuckDB. Generate positions from the array itself.
+    # Pass bylines without enrichment directly through DuckDB. Screen all
+    # selected names together so both paths apply the same name quality rules.
     with db.sql("""
         WITH direct AS (
             SELECT doi_key, unnest(cited) AS author,
@@ -581,6 +610,24 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
             FROM direct
             UNION ALL BY NAME
             SELECT * FROM read_parquet(?)
+        ), checked AS (
+            SELECT *,
+                   invalid_name_component(given) AS invalid_given,
+                   invalid_name_component(family) AS invalid_family,
+                   nonperson_byline(concat_ws(' ', given, family)) AS nonperson
+            FROM combined
+        ), screened AS (
+            SELECT doi, author_position, orcid, orcid_source, match_rule, conflict,
+                   CASE WHEN NOT (nonperson OR invalid_given) THEN given END AS given,
+                   CASE WHEN NOT (nonperson OR invalid_family) THEN family END AS family,
+                   CASE WHEN NOT (nonperson OR invalid_given) THEN given_source END AS given_source,
+                   CASE WHEN NOT (nonperson OR invalid_family) THEN family_source END AS family_source,
+                   CASE WHEN nonperson THEN 'non_person_byline'
+                        WHEN invalid_given AND invalid_family THEN 'invalid_given_and_family'
+                        WHEN invalid_given THEN 'invalid_given'
+                        WHEN invalid_family THEN 'invalid_family'
+                   END AS name_quality_issue
+            FROM checked
         )
         SELECT doi, author_position, given, family, orcid,
                complete_name(given, family) AS name_complete,
@@ -591,8 +638,9 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
                    name_complete
                    AND given_source IS NOT DISTINCT FROM 'citations'
                    AND family_source IS NOT DISTINCT FROM 'citations'
-               ) AS classification_blocked
-        FROM combined
+               ) AS classification_blocked,
+               name_quality_issue
+        FROM screened
     """, params=[str(path)]).to_arrow_reader(65_536) as reader:
         for batch in reader:
             duckdb_batches.check_disk_space(*disk_paths)
@@ -601,6 +649,7 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
             counts["complete"] += batch.column("name_complete").true_count
             counts["conflicts"] += batch.column("conflict").true_count
             counts["blocked_conflicts"] += batch.column("classification_blocked").true_count
+            counts["screened_names"] += batch.num_rows - batch.column("name_quality_issue").null_count
     if counts["written"] != expected:
         raise ValueError("Output count differs from the sum of selected byline lengths")
     path.unlink()
@@ -618,6 +667,7 @@ def output_schema(citations, openalex, orcids):
         "derivation": "Component source, with split rule for direct OpenAlex names",
         "conflict": "Contradictory name or ID evidence encountered during resolution",
         "classification_blocked": "Conflict unless both components of a complete name came from citations",
+        "name_quality_issue": "Malformed selected name components or a non-person byline cleared after selection",
     }
     inputs = [
         ("citations", citations, ["doi", "authors"]),
@@ -701,6 +751,7 @@ def merge_authors(citations, openalex, orcids, output, *, partitions=256,
     print(f"Wrote {counts['written']:,} positions to {output}. "
           f"{counts['complete']:,} complete names, {counts['conflicts']:,} flagged conflicts. "
           f"{counts['conflicts'] - counts['blocked_conflicts']:,} conflicts had complete citation names. "
+          f"Cleared malformed or non-person names at {counts['screened_names']:,} positions. "
           f"Of {counts['papers']:,} DOIs, {counts['replaced']:,} used OpenAlex bylines and "
           f"{counts['empty']:,} had no positions. Collapsed "
           f"{counts['inputs'] - counts['papers']:,} duplicate citation rows.", flush=True)

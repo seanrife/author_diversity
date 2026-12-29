@@ -324,3 +324,81 @@ class AuthorMergeTest(unittest.TestCase):
         self.assertTrue(complete_citation["conflict"])
         self.assertFalse(complete_citation["classification_blocked"])
         self.assertTrue(pa.types.is_boolean(result.schema.field("name_complete").type))
+
+    def test_merge_clears_invalid_names_without_dropping_byline_positions(self):
+        citation_examples = [
+            (("Jane", "."), ("Jane", None), "invalid_family", False),
+            (("J�ne", "Doe"), (None, "Doe"), "invalid_given", False),
+            (("null", "123"), (None, None), "invalid_given_and_family", False),
+            (("jane@example.com", "Doe"), (None, "Doe"), "invalid_given", False),
+            (("American Library", "Association"), (None, None), "non_person_byline", False),
+            (("The", "Editors"), (None, None), "non_person_byline", False),
+            (("小春", "佐藤"), ("小春", "佐藤"), None, True),
+            (("Amélie", "D’Arcy-Smith"), ("Amélie", "D’Arcy-Smith"), None, True),
+            (("Na", "Li"), ("Na", "Li"), None, True),
+            (("J.", "Doe"), ("J.", "Doe"), None, False),
+        ]
+        citation_doi = "10.1234/citation"
+        openalex_doi = "10.1234/openalex"
+        orcid_doi = "10.1234/orcid"
+        identifier = "0000-0002-1825-0097"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            citations = root / "citations.parquet"
+            openalex = root / "openalex_authors.parquet"
+            orcids = root / "orcids.parquet"
+            output = root / "authors.parquet"
+            pq.write_table(pa.table({
+                "doi": [citation_doi, openalex_doi, orcid_doi],
+                "authors": [
+                    json.dumps([{"given": given, "family": family}
+                                for (given, family), _, _, _ in citation_examples]),
+                    "[]",
+                    json.dumps([{"family": "Doe", "orcid": identifier}]),
+                ],
+            }), citations)
+            pq.write_table(pa.table({
+                "doi": [openalex_doi],
+                "author_position": [1],
+                "raw_author_name": ["The Publisher"],
+                "author_display_name": ["The Publisher"],
+                "raw_orcid": pa.array([None], type=pa.string()),
+                "author_orcid": pa.array([None], type=pa.string()),
+            }), openalex)
+            pq.write_table(pa.table({
+                "orcid": [identifier],
+                "given": ["Unknown"],
+                "surname": ["Doe"],
+                "name_source": ["citations"],
+                "orcid_disagreement": [False],
+                "byline_compatible": pa.array([None], type=pa.bool_()),
+            }), orcids)
+            merge_authors(citations, openalex, orcids, output, partitions=3,
+                          partitions_per_pass=1, threads=1)
+            result = pq.read_table(output)
+
+        self.assertEqual(result.num_rows, len(citation_examples) + 2)
+        rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
+        for position, (_, expected_name, issue, complete) in enumerate(citation_examples, start=1):
+            with self.subTest(position=position):
+                row = rows[citation_doi, position]
+                self.assertEqual((row["given"], row["family"]), expected_name)
+                self.assertEqual(row["name_quality_issue"], issue)
+                self.assertEqual(row["name_complete"], complete)
+                self.assertEqual(row["given_source"], "citations" if expected_name[0] else None)
+                self.assertEqual(row["family_source"], "citations" if expected_name[1] else None)
+
+        openalex_row = rows[openalex_doi, 1]
+        self.assertEqual(openalex_row["match_rule"], "openalex_byline")
+        self.assertEqual(openalex_row["name_quality_issue"], "non_person_byline")
+        self.assertIsNone(openalex_row["given"])
+        self.assertIsNone(openalex_row["family"])
+        self.assertFalse(openalex_row["name_complete"])
+
+        orcid_row = rows[orcid_doi, 1]
+        self.assertEqual(orcid_row["orcid"], identifier)
+        self.assertEqual(orcid_row["family"], "Doe")
+        self.assertEqual(orcid_row["name_quality_issue"], "invalid_given")
+        self.assertIsNone(orcid_row["given_source"])
+        self.assertIsNone(orcid_row["given"])
+        self.assertFalse(orcid_row["name_complete"])

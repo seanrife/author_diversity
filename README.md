@@ -49,7 +49,7 @@ poetry run python src/merge_authors.py
 
 The merge matches by ORCID, then by a unique compatible name. It uses position only when the bylines have equal length, the other matches preserve order, and the position is undisputed. Publication names take precedence over profiles. Compatible observations can fill gaps or expand initials. Equally supported, conflicting ORCID expansions leave the original initials or missing value in place.
 
-The output records `given`, `family`, and `orcid` with a separate source for each, plus `match_rule`. A true `name_complete` means both name fields are present and the given name passes the coverage report's initials check. The separate `conflict` flag identifies competing names, identifiers, or ambiguous matches, including disagreements resolved by source priority.
+The output records `given`, `family`, and `orcid` with a separate source for each, plus `match_rule`. The merge clears malformed names and recognized non-person bylines, preserves their positions, and records the reason in `name_quality_issue`. A true `name_complete` means both name fields remain present and the given name passes the initials check. The separate `conflict` flag identifies competing names, identifiers, or ambiguous matches, including disagreements resolved by source priority.
 
 Both demographic classifiers require a complete name. The `classification_blocked` flag determines which conflicts also exclude a position. A complete name taken directly from the citation byline can still be classified when a supplemental source disagrees.
 

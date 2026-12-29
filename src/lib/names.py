@@ -73,7 +73,7 @@ _CREDENTIALS = {"dds", "dmd", "md", "mph", "msc", "pharmd", "phd", "scd"}
 
 # Common two-word entries observed in the export that would otherwise look
 # like personal names. Keep these exclusions explicit for review.
-_NONPERSON_BYLINES = {
+NONPERSON_BYLINES = {
     "not available", "oxford analytica", "springer medizin", "the editors",
     "united nations", "world bank",
 }
@@ -276,7 +276,7 @@ def split_author_name(
     # In the same ORCID-linked comparison, given-first order matched 97.09%
     # of two-word raw bylines and 99.62% of profile names. With more words,
     # even the correct order can put part of a surname in the given name.
-    if not has_comma and name.count(" ") == 1 and name.casefold() not in _NONPERSON_BYLINES:
+    if not has_comma and name.count(" ") == 1 and name.casefold() not in NONPERSON_BYLINES:
         first, second = name.split()
         if _full_word(first) and _full_word(second):
             return NameSplit(first, second, "two_word_given_first")
