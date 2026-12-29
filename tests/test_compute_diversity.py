@@ -8,6 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.compute_diversity import compute_diversity
+from src.merge_study_data import merge_study_data
 
 
 class ComputeDiversityTest(unittest.TestCase):
@@ -60,3 +61,53 @@ class ComputeDiversityTest(unittest.TestCase):
         }, expected)
         self.assertEqual(result.schema.field("gender_blau").type, pa.float64())
         self.assertEqual(result.schema.field("ethnicity_blau").type, pa.float64())
+
+    def test_paper_merge_preserves_citation_rows_and_counts_original_bylines(self):
+        matched = "10.1234/matched"
+        variant = "https://doi.org/10.1234/MATCHED"
+        citations = pa.table({
+            "doi": [matched, variant, "10.1234/unmatched", None, "10.1234/no-array"],
+            "authors": ['[{"given":"Ada"},{}]', "[]", "[{", None, '{"given":"Ada"}'],
+            "year": [2021, 2022, 2023, 2024, 2025],
+            "supporting": [None, 0, 1, 2, 3],
+        })
+        diversity = pa.table({
+            "doi": [matched],
+            "gender_blau": [1.0],
+            "ethnicity_blau": pa.array([None], type=pa.float64()),
+        })
+        fields = pa.table({
+            "doi": [matched, variant, "10.1234/unmatched"],
+            "field_id": pa.array([32, 32, None], type=pa.int32()),
+        })
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            citation_path = root / "citations.parquet"
+            diversity_path = root / "diversity.parquet"
+            fields_path = root / "fields.parquet"
+            dictionary_path = root / "openalex_fields.csv"
+            output = root / "study_data.parquet"
+            pq.write_table(citations, citation_path)
+            pq.write_table(diversity, diversity_path)
+            pq.write_table(fields, fields_path)
+            dictionary_path.write_text(
+                "field_id,field_name,domain_name\n32,Psychology,Social Sciences\n",
+                encoding="utf-8",
+            )
+            merge_study_data(citation_path, diversity_path, fields_path, dictionary_path, output,
+                             partitions=3, partitions_per_pass=1, threads=1)
+            result = pq.read_table(output).sort_by("year")
+            self.assertEqual(set(root.iterdir()), {
+                citation_path, diversity_path, fields_path, dictionary_path, output,
+            })
+
+        self.assertEqual(result.select(citations.column_names).to_pylist(), citations.to_pylist())
+        self.assertEqual(result.column_names, citations.column_names + [
+            "gender_blau", "ethnicity_blau", "field_name", "domain_name", "author_count",
+        ])
+        self.assertEqual(result.column("gender_blau").to_pylist(), [1.0, 1.0, None, None, None])
+        self.assertEqual(result.column("ethnicity_blau").to_pylist(), [None] * 5)
+        self.assertEqual(result.column("field_name").to_pylist(), ["Psychology"] * 2 + [None] * 3)
+        self.assertEqual(result.column("domain_name").to_pylist(), ["Social Sciences"] * 2 + [None] * 3)
+        self.assertEqual(result.column("author_count").to_pylist(), [2, 0, None, None, None])
+        self.assertEqual(result.schema.field("author_count").type, pa.int64())
