@@ -9,6 +9,8 @@ Each pass stages a disjoint range of normalized DOI buckets. Resolve one
 bucket at a time so that only the relevant ORCID variants are held in Python.
 Keep the evidence for given and family names separately because an expanded
 given name and a publication surname often come from different observations.
+Retain conflicts for review. A conflict blocks classification unless both
+components of a complete name came directly from the citation byline.
 """
 
 import argparse
@@ -42,6 +44,7 @@ OUTPUT_SCHEMA = pa.schema([
     ("orcid_source", pa.string()),
     ("match_rule", pa.string()),
     ("conflict", pa.bool_()),
+    ("classification_blocked", pa.bool_()),
 ])
 
 
@@ -508,7 +511,10 @@ def load_variants(db, orcids):
 
 def stage_merged(db, path, lookup, disk_paths):
     """Stream the bylines needing Python comparisons into a temporary Parquet."""
-    schema = OUTPUT_SCHEMA.remove(OUTPUT_SCHEMA.get_field_index("name_complete"))
+    schema = pa.schema([
+        field for field in OUTPUT_SCHEMA
+        if field.name not in ("name_complete", "classification_blocked")
+    ])
     records = db.execute("SELECT doi_key, cited, oa_authors FROM papers WHERE needs_merge")
     rows = []
     with pq.ParquetWriter(path, schema, compression="zstd") as writer:
@@ -531,7 +537,7 @@ def stage_merged(db, path, lookup, disk_paths):
 
 
 def write_bucket(db, writer, orcids, scratch, disk_paths):
-    """Validate the merged positions and stream all rows through one completeness rule."""
+    """Validate the merged positions and compute completeness and conflict flags."""
     counts = Counter()
     papers, inputs, expected, empty, replaced = db.execute("""
         SELECT count(*), sum(copies), sum(positions), countif(positions = 0),
@@ -578,7 +584,14 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
         )
         SELECT doi, author_position, given, family, orcid,
                complete_name(given, family) AS name_complete,
-               given_source, family_source, orcid_source, match_rule, conflict
+               given_source, family_source, orcid_source, match_rule, conflict,
+               -- Conflicting enrichment cannot invalidate a complete name
+               -- whose two components came from the citation byline.
+               conflict AND NOT (
+                   name_complete
+                   AND given_source IS NOT DISTINCT FROM 'citations'
+                   AND family_source IS NOT DISTINCT FROM 'citations'
+               ) AS classification_blocked
         FROM combined
     """, params=[str(path)]).to_arrow_reader(65_536) as reader:
         for batch in reader:
@@ -587,6 +600,7 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
             counts["written"] += batch.num_rows
             counts["complete"] += batch.column("name_complete").true_count
             counts["conflicts"] += batch.column("conflict").true_count
+            counts["blocked_conflicts"] += batch.column("classification_blocked").true_count
     if counts["written"] != expected:
         raise ValueError("Output count differs from the sum of selected byline lengths")
     path.unlink()
@@ -603,6 +617,7 @@ def output_schema(citations, openalex, orcids):
         "initials_pattern": names.INITIALS,
         "derivation": "Component source, with split rule for direct OpenAlex names",
         "conflict": "Contradictory name or ID evidence encountered during resolution",
+        "classification_blocked": "Conflict unless both components of a complete name came from citations",
     }
     inputs = [
         ("citations", citations, ["doi", "authors"]),
@@ -685,6 +700,7 @@ def merge_authors(citations, openalex, orcids, output, *, partitions=256,
         output.hardlink_to(partial)
     print(f"Wrote {counts['written']:,} positions to {output}. "
           f"{counts['complete']:,} complete names, {counts['conflicts']:,} flagged conflicts. "
+          f"{counts['conflicts'] - counts['blocked_conflicts']:,} conflicts had complete citation names. "
           f"Of {counts['papers']:,} DOIs, {counts['replaced']:,} used OpenAlex bylines and "
           f"{counts['empty']:,} had no positions. Collapsed "
           f"{counts['inputs'] - counts['papers']:,} duplicate citation rows.", flush=True)

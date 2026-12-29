@@ -3,7 +3,8 @@
 Run with poetry run python src/classify_author_gender.py after installing
 nomquamgender 0.1.4 in the project environment. This script reads the merged
 authors file and writes one row per position where name_complete is true
-and conflict is false. Null flags are ineligible.
+and classification_blocked is false. Older inputs use the conflict flag.
+Null flags are ineligible.
 
 The estimates use name associations from the package's bundled reference
 data. They do not measure gender identity. The package transliterates and
@@ -54,7 +55,6 @@ INPUT_SCHEMA = pa.schema([
     ("author_position", pa.int64()),
     ("given", pa.string()),
     ("name_complete", pa.bool_()),
-    ("conflict", pa.bool_()),
 ])
 ESTIMATE_SCHEMA = pa.schema([
     ("gender_estimate", pa.string()),
@@ -129,7 +129,12 @@ def classify_authors(authors, output, *, batch_rows=250_000, max_uncertainty=0.1
         pq.ParquetFile(authors) as source,
         TemporaryDirectory(dir=output.parent) as directory,
     ):
-        for field in INPUT_SCHEMA:
+        # Older merged files only have the original, stricter conflict flag.
+        conflict_column = (
+            "classification_blocked" if "classification_blocked" in source.schema_arrow.names else "conflict"
+        )
+        input_schema = INPUT_SCHEMA.append(pa.field(conflict_column, pa.bool_()))
+        for field in input_schema:
             if field.name not in source.schema_arrow.names:
                 raise ValueError(f"Missing required column {field.name} in {authors}")
             if source.schema_arrow.field(field.name).type != field.type:
@@ -139,7 +144,7 @@ def classify_authors(authors, output, *, batch_rows=250_000, max_uncertainty=0.1
             metadata={
                 "authors_input": str(authors),
                 "authors_rows": str(source.metadata.num_rows),
-                "eligibility": "name_complete = true AND conflict = false",
+                "eligibility": f"name_complete = true AND {conflict_column} = false",
                 "model": "nomquamgender.NBGC with bundled reference data",
                 "nomquamgender_version": version("nomquamgender"),
                 "model_input": "given",
@@ -153,10 +158,10 @@ def classify_authors(authors, output, *, batch_rows=250_000, max_uncertainty=0.1
         partial = Path(directory) / output.name
         with pq.ParquetWriter(partial, schema, compression="zstd") as writer:
             for batch_number, batch in enumerate(
-                source.iter_batches(batch_size=batch_rows, columns=INPUT_SCHEMA.names), start=1
+                source.iter_batches(batch_size=batch_rows, columns=input_schema.names), start=1
             ):
                 scanned += batch.num_rows
-                mask = pc.and_(batch.column("name_complete"), pc.invert(batch.column("conflict")))
+                mask = pc.and_(batch.column("name_complete"), pc.invert(batch.column(conflict_column)))
                 eligible = batch.filter(mask, null_selection_behavior="drop")
                 eligible_rows += eligible.num_rows
                 if eligible.num_rows:
