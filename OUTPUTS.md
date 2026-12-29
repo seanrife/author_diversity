@@ -14,6 +14,7 @@ The default location for these files is `outputs/`. The row counts come from the
 | [author_gender.parquet](#author_genderparquet) | One eligible author position with a name-based gender estimate or abstention | 470,803,540 |
 | [author_ethnicity.parquet](#author_ethnicityparquet) | One eligible author position with a name-based ethnicity estimate or abstention | 470,803,540 |
 | [diversity.parquet](#diversityparquet) | One DOI with its gender and ethnicity diversity indices | — |
+| [study_data.parquet](#study_dataparquet) | One citation input row with author count, team diversity, and OpenAlex field labels | — |
 | [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet) | One input DOI row with its primary field, when resolved | 191,524,574 |
 | [doi_openalex_ids.parquet](#doi_openalex_idsparquet) | One input DOI row with its OpenAlex Work ID match or candidates | — |
 
@@ -132,6 +133,7 @@ Unsuccessful attempts leave both parsed components null. `missing` means the inp
 | `orcid_source` | Text | `citations`, `openalex_raw`, or `openalex_profile` identifies the field that supplied the ID. Null when the ID is missing. |
 | `match_rule` | Text | How this position was associated with an OpenAlex entry, or why it stands alone. The six values are listed below. |
 | `conflict` | Boolean | True when resolution encountered competing name or identifier evidence or an ambiguous position match. It stays true when source priority resolved the disagreement. False means the merge detected no such conflict, including cases with little evidence. |
+| `classification_blocked` | Boolean | True when `conflict` is true and the name is incomplete or at least one name component came from outside the citation byline. A complete name with both `given_source` and `family_source` equal to `citations` can be classified even when `conflict` is true. Classifiers also require `name_complete = true`. |
 
 ### How to read `match_rule`
 
@@ -208,7 +210,7 @@ When both ID fields are null, there was no usable ID. Repeated Works rows with t
 
 ## author_gender.parquet
 
-[classify_author_gender.py](src/classify_author_gender.py) reads `authors.parquet` and keeps positions where `name_complete = true` and `conflict = false`. It passes `given`, which may include middle names or initials, to [nomquamgender](https://github.com/ianvanbuskirk/nomquamgender#annotate-names). The library transliterates and lowercases the input, looks up the full given-name string, and tries its first word if the full string is absent. The estimates describe associations in the library's reference data and do not establish anyone's gender identity.
+[classify_author_gender.py](src/classify_author_gender.py) reads `authors.parquet` and keeps positions where `name_complete = true` and `classification_blocked = false`. Older author files without the new flag use `conflict = false`. It passes `given`, which may include middle names or initials, to [nomquamgender](https://github.com/ianvanbuskirk/nomquamgender#annotate-names). The library transliterates and lowercases the input, looks up the full given-name string, and tries its first word if the full string is absent. The estimates describe associations in the library's reference data and do not establish anyone's gender identity.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -224,7 +226,9 @@ An eligible author with a null label still has an output row. A score of 0.50 in
 
 ## author_ethnicity.parquet
 
-[classify_author_ethnicity.py](src/classify_author_ethnicity.py) passes the `given` and `family` fields to Ethnicolr's [Wikipedia/Wikidata full-name model](https://appeler.github.io/ethnicolr/model_cards.html). One row is exported for each position with `name_complete = true` and `conflict = false`, including positions the model declines to score. The model's categories and probabilities describe name patterns in its reference data. The script applies no additional probability cutoff.
+[classify_author_ethnicity.py](src/classify_author_ethnicity.py) passes the `given` and `family` fields to Ethnicolr's [Wikipedia/Wikidata full-name model](https://appeler.github.io/ethnicolr/model_cards.html). One row is exported for each position with `name_complete = true` and `classification_blocked = false`, including positions the model declines to score. Older author files without the new flag use `conflict = false`. The model's categories and probabilities describe name patterns in its reference data. The script applies no additional probability cutoff.
+
+Within a run, the classifier can reuse a prediction or abstention for an exact pair of `given` and `family` values. It keeps up to 500,000 recently used pairs in memory by default. Use `--cache-size` to change this limit or set it to zero to disable reuse across batches.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -275,6 +279,28 @@ For each dimension, let `n` be the number of classified positions and `n_k` the 
 
 A paper can appear with both indices null if its classifications fall short of two authors on each dimension. To include papers with no valid author classifications, start from the study DOI list, normalize and deduplicate its DOIs, and left join this file by DOI.
 
+## study_data.parquet
+
+[merge_study_data.py](src/merge_study_data.py) left joins [diversity.parquet](#diversityparquet), [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet), and fallback author counts from [authors.parquet](#authorsparquet) to `inputs/citations.parquet` on normalized DOI. It keeps every citation row and preserves its original DOI. Repeated citation DOIs remain repeated. Identical field assignments for the same normalized DOI collapse to one lookup row. Multiple diversity rows or conflicting field codes for one DOI cause the merge to stop.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `doi` | Text | Original DOI from the citation row, including any variation in spelling or capitalization. |
+| `authors` | Text | Original JSON-encoded citation byline. |
+| `year` | 64-bit integer | Publication year from the citation file. |
+| `supporting` | 64-bit integer | Supporting citation count from the citation file. |
+| `contradicting` | 64-bit integer | Contradicting citation count from the citation file. |
+| `mentioning` | 64-bit integer | Mentioning citation count from the citation file. |
+| `total` | 64-bit integer | Total citation count from the citation file. |
+| `gender_blau` | 64-bit float | Adjusted gender Blau index. Null if the index is unavailable for the DOI. |
+| `ethnicity_blau` | 64-bit float | Adjusted ethnicity Blau index. Null if the index is unavailable for the DOI. |
+| `field_name` | Text | Name for the OpenAlex primary field code, looked up in `inputs/openalex_fields.csv`. Null if no code is available. |
+| `domain_name` | Text | Broader domain for that field, from the same dictionary. Null if no code is available. |
+| `author_count` | 64-bit integer | Number of positions in a nonempty citation byline, including entries with missing names. For an empty, missing, or unreadable byline, counts the positions for that DOI in `authors.parquet` when available. Without a match, an empty array counts as zero and a missing or unreadable byline yields null. |
+| `author_count_source` | Text | `citations` for a count from the original citation byline, including an empty array left at zero. `authors` for a count from `authors.parquet`. Null when no count is available. |
+
+The field and domain names replace `field_id`. The four citation counts are set to zero when all four are null across every row for the normalized DOI. If the DOI is missing, the check uses that row alone. When any citation count is recorded for a DOI, its counts are copied as supplied, including any nulls. The author count includes all positions from the selected source and can differ from the numbers of classified authors used for the two diversity indices.
+
 ## File metadata and reproducibility
 
 Parquet stores file-level information in its footer. These values describe the whole export and are separate from the columns above. Paths reflect the machine and command used to create each file.
@@ -285,9 +311,10 @@ Parquet stores file-level information in its footer. These values describe the w
 | All three direct OpenAlex exports | `openalex_snapshot_date` gives the release date. `openalex_manifest` gives the URL of the file listing the Works snapshot parts. |
 | OpenAlex authors | `retrieved_at_utc` records when extraction began, `doi_input` identifies the requested DOI file, and `work_files_scanned_per_pass` counts snapshot files per pass. |
 | ORCID lookup | `citations_input` and `openalex_input` give input paths. `citation_rows` and `openalex_author_rows` give input sizes. `row_grain`, `name_conflict_rule`, and `name_split_rule` describe the unit of observation and name processing. `openalex_snapshot_date` is copied when available. |
-| Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, and `conflict` describe position selection, the exact initials expression, and how to interpret the output. |
+| Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, `conflict`, and `classification_blocked` describe position selection, name resolution, and which conflicts prevent classification. |
 | Field map | `doi_input` and `field_dictionary` identify inputs. `openalex_field_path` gives the source field. `row_grain` and `field_resolution` describe row retention and how competing codes are handled. |
 | Work ID map | `duckdb_version` records the DuckDB version used to build the map. |
 | Author gender | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the source, selection, and name field. `model` and `nomquamgender_version` identify the estimator and installed package version. `max_uncertainty` gives the cutoff on the smaller of the two category probabilities, and `classification_rule` records how the score maps to a label. |
-| Author ethnicity | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the input and selection. `model` and `ethnicolr_version` record the estimator and package version. When inference runs, the footer also records available `model_id`, `model_revision`, `reference_population`, and `calibration_status` values from Ethnicolr. `category_labels` lists the model labels and `probability_columns` maps any optional probability columns to them. |
+| Author ethnicity | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the input and selection. `model` and `ethnicolr_version` record the estimator and package version. When inference runs, the footer also records available `model_id`, `model_revision`, `reference_population`, and `calibration_status` values from Ethnicolr. `category_labels` lists the model labels and `probability_columns` maps any optional probability columns to them. `name_cache_size` records the maximum number of name pairs retained across batches. |
 | Diversity | `gender_input`, `ethnicity_input`, `gender_input_rows`, and `ethnicity_input_rows` identify the input files and their row counts. `row_grain`, `gender_eligibility`, `ethnicity_eligibility`, `adjustment`, and `minimum_classified_authors` record the row selection and index definition. |
+| Study data | `citations_input`, `authors_input`, `diversity_input`, `fields_input`, and their corresponding `*_rows` values record the input files and row counts. `field_dictionary` identifies the lookup CSV. `row_grain`, `doi_match`, `citation_count_rule`, and `author_count_rule` record the merge policies. `openalex_snapshot_date` is copied from the field map when available. |

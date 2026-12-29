@@ -51,6 +51,8 @@ The merge matches by ORCID, then by a unique compatible name. It uses position o
 
 The output records `given`, `family`, and `orcid` with a separate source for each, plus `match_rule`. A true `name_complete` means both name fields are present and the given name passes the coverage report's initials check. The separate `conflict` flag identifies competing names, identifiers, or ambiguous matches, including disagreements resolved by source priority.
 
+Both demographic classifiers require a complete name. The `classification_blocked` flag determines which conflicts also exclude a position. A complete name taken directly from the citation byline can still be classified when a supplemental source disagrees.
+
 ### OpenAlex field and work-ID maps
 
 ```bash
