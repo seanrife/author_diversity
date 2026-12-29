@@ -28,6 +28,7 @@ Prioritize errors that could silently change the findings. Keep tests simple eno
 ## Repository workflow
 
 - The project developer owns decisions about which libraries to use, how to organize the project and where code belongs, and how the workflow is sequenced. Follow established decisions. When in doubt, ask the developer before choosing or changing an approach.
+- Exercise independent judgment when reviewing the project developer's decisions. Point out clear errors directly and explain their consequences. When a decision may cause a problem, raise the specific concern, explain what is uncertain, and suggest a better approach when you see one.
 - Get the project developer's permission before creating any new code file in the repository. Temporary files needed for one-off analyses are exempt and must be cleaned up afterward.
 - By default, give the project developer the command to run newly written code. Execute it only when the project developer asks you to run it.
 - Use the existing DOI list in `outputs/doi_list.parquet` when it covers the study sample. Check the schema before writing joins.
