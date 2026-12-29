@@ -13,6 +13,7 @@ The default location for these files is `outputs/`. The row counts come from the
 | [authors.parquet](#authorsparquet) | One author position on the selected byline for a study DOI | 560,533,404 |
 | [author_gender.parquet](#author_genderparquet) | One eligible author position with a name-based gender estimate or abstention | 470,803,540 |
 | [author_ethnicity.parquet](#author_ethnicityparquet) | One eligible author position with a name-based ethnicity estimate or abstention | 470,803,540 |
+| [diversity.parquet](#diversityparquet) | One DOI with its gender and ethnicity diversity indices | — |
 | [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet) | One input DOI row with its primary field, when resolved | 191,524,574 |
 | [doi_openalex_ids.parquet](#doi_openalex_idsparquet) | One input DOI row with its OpenAlex Work ID match or candidates | — |
 
@@ -260,6 +261,20 @@ The inspected file has the eight columns above and 467,421,534 labeled rows. The
 | `p_italian` | `GreaterEuropean,WestEuropean,Italian` |
 | `p_nordic` | `GreaterEuropean,WestEuropean,Nordic` |
 
+## diversity.parquet
+
+[compute_diversity.py](src/compute_diversity.py) combines `author_gender.parquet` and `author_ethnicity.parquet` by DOI and author position before aggregating to one row per DOI. It includes papers with at least one valid classification on either dimension. Gender classifications are `gf` and `gm`. Ethnicity classifications are the original Ethnicolr labels on scored rows with no abstention. The script applies no additional probability cutoff.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `doi` | Text | Unique normalized DOI carried over from the classification files. |
+| `gender_blau` | 64-bit float | Team-size-adjusted Blau index among the paper's gender-classified authors. Null if fewer than two have a gender label. |
+| `ethnicity_blau` | 64-bit float | Team-size-adjusted Blau index among the paper's ethnicity-classified authors. Null if fewer than two have an ethnicity label. |
+
+For each dimension, let `n` be the number of classified positions and `n_k` the number in category `k`. The adjusted index is `1 - sum(n_k * (n_k - 1)) / (n * (n - 1))`. It gives the fraction of distinct pairs of classified authors with different labels. For example, if three authors have gender labels `gf`, `gf`, and `gm`, two of the three distinct pairs differ, so the index is 2/3. If two authors are classified and both share a label, the index is 0. The finite-team correction uses only the number classified for the relevant dimension. [Harrison and Klein (2007)](https://faculty.wharton.upenn.edu/wp-content/uploads/2012/05/Harrison-Klein_2007_AMR.pdf#page=13)
+
+A paper can appear with both indices null if its classifications fall short of two authors on each dimension. To include papers with no valid author classifications, start from the study DOI list, normalize and deduplicate its DOIs, and left join this file by DOI.
+
 ## File metadata and reproducibility
 
 Parquet stores file-level information in its footer. These values describe the whole export and are separate from the columns above. Paths reflect the machine and command used to create each file.
@@ -275,3 +290,4 @@ Parquet stores file-level information in its footer. These values describe the w
 | Work ID map | `duckdb_version` records the DuckDB version used to build the map. |
 | Author gender | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the source, selection, and name field. `model` and `nomquamgender_version` identify the estimator and installed package version. `max_uncertainty` gives the cutoff on the smaller of the two category probabilities, and `classification_rule` records how the score maps to a label. |
 | Author ethnicity | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the input and selection. `model` and `ethnicolr_version` record the estimator and package version. When inference runs, the footer also records available `model_id`, `model_revision`, `reference_population`, and `calibration_status` values from Ethnicolr. `category_labels` lists the model labels and `probability_columns` maps any optional probability columns to them. |
+| Diversity | `gender_input`, `ethnicity_input`, `gender_input_rows`, and `ethnicity_input_rows` identify the input files and their row counts. `row_grain`, `gender_eligibility`, `ethnicity_eligibility`, `adjustment`, and `minimum_classified_authors` record the row selection and index definition. |
