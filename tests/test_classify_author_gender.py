@@ -52,3 +52,26 @@ class ClassifyAuthorGenderTest(unittest.TestCase):
         self.assertEqual(result.column("reference_count").to_pylist(), [120, 55, 0, 0, 120])
         self.assertEqual(result.schema.field("p_gendered_female").type, pa.float64())
         self.assertEqual(result.schema.metadata[b"max_uncertainty"], b"0.1")
+
+    def test_classification_blocked_takes_precedence_over_audit_conflict(self):
+        model = nqg.NBGC(reference={"julia": [3, 120, 0.9]})
+        authors = pa.table({
+            "doi": ["10.1234/fixture"] * 4,
+            "author_position": [1, 2, 3, 4],
+            "given": ["Julia", "Julia", "J.", "Julia"],
+            "name_complete": [True, True, False, True],
+            "conflict": [True, True, False, False],
+            "classification_blocked": [False, True, False, None],
+        })
+        with TemporaryDirectory() as directory:
+            input_path = Path(directory) / "authors.parquet"
+            output_path = Path(directory) / "author_gender.parquet"
+            pq.write_table(authors, input_path)
+            with patch("src.classify_author_gender.nqg.NBGC", return_value=model):
+                classify_authors(input_path, output_path, batch_rows=2)
+            result = pq.read_table(output_path)
+
+        self.assertEqual(result.column("author_position").to_pylist(), [1])
+        self.assertEqual(result.column("gender_estimate").to_pylist(), ["gf"])
+        self.assertEqual(result.schema.metadata[b"eligibility"],
+                         b"name_complete = true AND classification_blocked = false")
