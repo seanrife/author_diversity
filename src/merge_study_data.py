@@ -2,9 +2,10 @@
 
 Keep one row for every input citation row. Preserve the original DOI and
 use its normalized form for matching. Missing enrichment stays null.
-Count the positions in the original citation authors array, including
-positions without names. An empty array counts as zero. Missing, invalid,
-or non-array JSON yields a null count.
+Set all four citation counts to zero when none are recorded for the DOI.
+Count every position in a nonempty citation byline, including positions
+without names. Fall back to the positions in authors.parquet for an empty
+or unreadable byline and record which file supplied the count.
 
 Stage only a range of DOI partitions at a time. Process and discard each
 staged partition before starting the next range. The final output needs
@@ -32,6 +33,7 @@ ADDED_FIELDS = [
     pa.field("field_name", pa.string()),
     pa.field("domain_name", pa.string()),
     pa.field("author_count", pa.int64()),
+    pa.field("author_count_source", pa.string()),
 ]
 
 
@@ -74,7 +76,7 @@ def inspect_input(path, required):
 def stage_source(db, source, destination, columns, *, keep_unkeyed=False, condition="true"):
     """Partition a projected set of columns using the shared DOI normalization."""
     # Stage unmatched blank citation keys in one bucket so those rows survive
-    # the left joins. Skip blank keys in the two lookup sources.
+    # the left joins. Skip blank keys in lookup sources.
     print(f"Reading {source}.", flush=True)
     [(written,)] = db.execute(f"""
         COPY (
@@ -88,7 +90,29 @@ def stage_source(db, source, destination, columns, *, keep_unkeyed=False, condit
     return written
 
 
-def create_lookups(db, diversity_files, field_files):
+def stage_author_counts(db, authors, citation_stage, destination):
+    """Count merged author positions only for DOIs that may need a fallback."""
+    print(f"Counting fallback author positions from {authors}.", flush=True)
+    db.execute("""
+        COPY (
+            WITH needs_count AS (
+                SELECT doi_key
+                FROM read_parquet($citations, hive_partitioning = false)
+                WHERE doi_key IS NOT NULL AND coalesce(citation_author_count, 0) = 0
+            ), author_positions AS (
+                SELECT normalize_doi(doi) AS doi_key
+                FROM read_parquet($authors, hive_partitioning = false)
+                WHERE in_pass(doi_bucket(doi_key))
+            )
+            SELECT doi_key, count(*) AS enriched_author_count, doi_bucket(doi_key) AS bucket
+            FROM author_positions SEMI JOIN needs_count USING (doi_key)
+            GROUP BY doi_key
+        ) TO $destination (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket))
+    """, {"authors": str(authors), "citations": str(citation_stage / "bucket=*" / "*.parquet"),
+          "destination": str(destination)}).fetchall()
+
+
+def create_lookups(db, diversity_files, field_files, author_count_files):
     """Build at most one row per normalized DOI on each right side of the join."""
     if diversity_files:
         # The diversity export is paper-level. Reject duplicate keys rather
@@ -126,26 +150,53 @@ def create_lookups(db, diversity_files, field_files):
     else:
         db.execute("CREATE TEMP TABLE field_lookup (doi_key VARCHAR, field_name VARCHAR, domain_name VARCHAR)")
 
+    if author_count_files:
+        db.execute("""
+            CREATE TEMP TABLE author_count_lookup AS
+            SELECT doi_key, enriched_author_count FROM read_parquet(?, hive_partitioning = false)
+        """, [author_count_files])
+    else:
+        db.execute("CREATE TEMP TABLE author_count_lookup (doi_key VARCHAR, enriched_author_count BIGINT)")
 
-def write_bucket(db, writer, schema, citation_files, diversity_files, field_files, disk_paths):
-    """Write original citation columns and their optional enrichment for one bucket."""
-    create_lookups(db, diversity_files, field_files)
+
+def write_bucket(db, writer, schema, citation_files, diversity_files, field_files,
+                 author_count_files, disk_paths):
+    """Write citation counts and optional enrichment for one bucket."""
+    create_lookups(db, diversity_files, field_files, author_count_files)
     written = 0
-    # TRY_CAST turns malformed JSON into null. json_array_length alone
-    # would report zero for valid JSON values that are not arrays.
+    # Preserve all-null rows for repeated DOIs that have recorded counts on
+    # another row. An unkeyed row can only use its own citation counts.
     with db.sql("""
-        WITH citations AS (
-            SELECT *, try_cast(authors AS JSON) AS parsed_byline
-            FROM read_parquet(?, hive_partitioning = false)
+        WITH recorded_counts AS (
+            SELECT DISTINCT doi_key FROM read_parquet(?, hive_partitioning = false)
+            WHERE doi_key IS NOT NULL
+              AND coalesce(supporting, contradicting, mentioning, total) IS NOT NULL
+        ), citations AS (
+            SELECT c.*, (
+                coalesce(c.supporting, c.contradicting, c.mentioning, c.total) IS NULL
+                AND r.doi_key IS NULL
+            ) AS zero_citation_counts
+            FROM read_parquet(?, hive_partitioning = false) c
+            LEFT JOIN recorded_counts r USING (doi_key)
         )
-        SELECT c.* EXCLUDE (doi_key, parsed_byline), d.gender_blau, d.ethnicity_blau,
-               f.field_name, f.domain_name,
-               CASE WHEN json_type(c.parsed_byline) = 'ARRAY'
-                    THEN json_array_length(c.parsed_byline)::BIGINT END AS author_count
+        SELECT c.* EXCLUDE (doi_key, citation_author_count, zero_citation_counts) REPLACE (
+                   CASE WHEN zero_citation_counts THEN 0 ELSE c.supporting END AS supporting,
+                   CASE WHEN zero_citation_counts THEN 0 ELSE c.contradicting END AS contradicting,
+                   CASE WHEN zero_citation_counts THEN 0 ELSE c.mentioning END AS mentioning,
+                   CASE WHEN zero_citation_counts THEN 0 ELSE c.total END AS total
+               ),
+               d.gender_blau, d.ethnicity_blau, f.field_name, f.domain_name,
+               coalesce(nullif(c.citation_author_count, 0), a.enriched_author_count,
+                        c.citation_author_count) AS author_count,
+               CASE WHEN c.citation_author_count > 0 THEN 'citations'
+                    WHEN a.enriched_author_count IS NOT NULL THEN 'authors'
+                    WHEN c.citation_author_count = 0 THEN 'citations'
+               END AS author_count_source
         FROM citations c
         LEFT JOIN diversity_lookup d USING (doi_key)
         LEFT JOIN field_lookup f USING (doi_key)
-    """, params=[citation_files]).to_arrow_reader(65_536) as reader:
+        LEFT JOIN author_count_lookup a USING (doi_key)
+    """, params=[citation_files, citation_files]).to_arrow_reader(65_536) as reader:
         for batch in reader:
             duckdb_batches.check_disk_space(*disk_paths)
             if not batch.schema.equals(schema):
@@ -154,10 +205,12 @@ def write_bucket(db, writer, schema, citation_files, diversity_files, field_file
             written += batch.num_rows
     db.execute("DROP TABLE diversity_lookup")
     db.execute("DROP TABLE field_lookup")
+    db.execute("DROP TABLE author_count_lookup")
     return written
 
 
 def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
+                     authors=Path("outputs/authors.parquet"),
                      partitions=128, partitions_per_pass=32, memory_limit="4GB",
                      threads=4, scratch_dir=None):
     """Write a validated output without overwriting inputs or a previous export."""
@@ -166,14 +219,20 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
     if output.exists():
         raise FileExistsError(f"Output already exists at {output}")
     text_types = (pa.string(), pa.large_string())
-    citation_schema, citation_rows = inspect_input(citations, {"doi": text_types, "authors": text_types})
+    citation_schema, citation_rows = inspect_input(citations, {
+        "doi": text_types, "authors": text_types,
+        "supporting": (pa.int64(),), "contradicting": (pa.int64(),),
+        "mentioning": (pa.int64(),), "total": (pa.int64(),),
+    })
+    _, author_rows = inspect_input(authors, {"doi": text_types, "author_position": (pa.int64(),)})
     diversity_schema, diversity_rows = inspect_input(diversity, {
         "doi": text_types, "gender_blau": (pa.float64(),), "ethnicity_blau": (pa.float64(),),
     })
     if "author_position" in diversity_schema.names:
         raise ValueError("Expected DOI-level diversity data. Regenerate with compute_diversity.py.")
     fields_schema, field_rows = inspect_input(fields, {"doi": text_types, "field_id": (pa.int32(),)})
-    reserved = {"doi_key", "bucket", "parsed_byline", *(field.name for field in ADDED_FIELDS)}
+    reserved = {"doi_key", "bucket", "citation_author_count", "zero_citation_counts",
+                *(field.name for field in ADDED_FIELDS)}
     if collision := reserved.intersection(citation_schema.names):
         raise ValueError(f"Citation columns conflict with merge columns: {', '.join(sorted(collision))}")
     dictionary = read_field_dictionary(field_dictionary)
@@ -181,12 +240,20 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
     metadata = dict(citation_schema.metadata or {})
     metadata.update({
         "citations_input": str(citations), "citations_rows": str(citation_rows),
+        "authors_input": str(authors), "authors_rows": str(author_rows),
         "diversity_input": str(diversity), "diversity_rows": str(diversity_rows),
         "fields_input": str(fields), "fields_rows": str(field_rows),
         "field_dictionary": str(field_dictionary),
         "row_grain": "One row per input citation row",
         "doi_match": "Normalized DOI for matching; original citation DOI in output",
-        "author_count_rule": "Original citation byline array length; null for missing or unreadable bylines",
+        "citation_count_rule": (
+            "Set all four counts to zero when every count is null for the normalized DOI. "
+            "Check only the current row if the DOI is missing."
+        ),
+        "author_count_rule": (
+            "Nonempty citation byline length, else count positions in authors input. "
+            "Without a match, use zero for an empty array and null for missing or unreadable bylines."
+        ),
     })
     if snapshot := (fields_schema.metadata or {}).get(b"openalex_snapshot_date"):
         metadata["openalex_snapshot_date"] = snapshot
@@ -209,22 +276,35 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
                     duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
                     doi.register_doi_macros(db, partitions)
                     db.register("field_dictionary", dictionary)
-                    citation_stage, diversity_stage, field_stage = (
-                        scratch / "citations", scratch / "diversity", scratch / "fields"
-                    )
+                    # Non-array JSON has no byline length. An empty array has
+                    # length zero and remains distinguishable from malformed JSON.
+                    db.execute("""
+                        CREATE TEMP MACRO byline_length(byline) AS CASE
+                            WHEN json_type(try_cast(byline AS JSON)) = 'ARRAY'
+                            THEN json_array_length(try_cast(byline AS JSON))::BIGINT
+                        END
+                    """)
+                    citation_stage = scratch / "citations"
+                    diversity_stage = scratch / "diversity"
+                    field_stage = scratch / "fields"
+                    author_count_stage = scratch / "author_counts"
                     duckdb_batches.check_disk_space(*disk_paths)
-                    staged = stage_source(db, citations, citation_stage, "*", keep_unkeyed=True)
+                    staged = stage_source(db, citations, citation_stage,
+                                          "*, byline_length(authors) AS citation_author_count",
+                                          keep_unkeyed=True)
                     if not staged:
                         continue
                     duckdb_batches.check_disk_space(*disk_paths)
                     stage_source(db, diversity, diversity_stage, "gender_blau, ethnicity_blau")
                     duckdb_batches.check_disk_space(*disk_paths)
                     stage_source(db, fields, field_stage, "field_id", condition="field_id IS NOT NULL")
+                    duckdb_batches.check_disk_space(*disk_paths)
+                    stage_author_counts(db, authors, citation_stage, author_count_stage)
                     pass_rows = 0
                     for bucket in sorted(citation_stage.glob("bucket=*")):
                         file_groups = [
                             sorted(str(path) for path in (folder / bucket.name).glob("*.parquet"))
-                            for folder in (citation_stage, diversity_stage, field_stage)
+                            for folder in (citation_stage, diversity_stage, field_stage, author_count_stage)
                         ]
                         pass_rows += write_bucket(db, writer, schema, *file_groups, disk_paths)
                         for files in file_groups:
@@ -245,6 +325,8 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--citations", type=Path, default=Path("inputs/citations.parquet"))
+    parser.add_argument("--authors", type=Path, default=Path("outputs/authors.parquet"),
+                        help="Merged author positions for DOIs without a usable citation byline")
     parser.add_argument("--diversity", type=Path, default=Path("outputs/diversity.parquet"))
     parser.add_argument("--fields", type=Path, default=Path("outputs/doi_openalex_fields.parquet"))
     parser.add_argument("--field-dictionary", type=Path, default=Path("inputs/openalex_fields.csv"))
