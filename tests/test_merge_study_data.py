@@ -62,6 +62,28 @@ class MergeStudyDataTest(unittest.TestCase):
                 citation_path, authors_path, diversity_path, fields_path, dictionary_path, output,
             })
 
+            parallel = root / "parallel.parquet"
+            scratch = root / "scratch"
+            merge_study_data(citation_path, diversity_path, fields_path, dictionary_path, parallel,
+                             authors=authors_path, partitions=3, partitions_per_pass=3,
+                             threads=2, workers=2, scratch_dir=scratch)
+            self.assertTrue(result.equals(pq.read_table(parallel).sort_by("year"), check_metadata=True))
+
+            filtered_output = root / "with_authors.parquet"
+            merge_study_data(citation_path, diversity_path, fields_path, dictionary_path, filtered_output,
+                             authors=authors_path, partitions=3, partitions_per_pass=3,
+                             threads=2, workers=2, scratch_dir=scratch, drop_no_authors=True)
+            filtered = pq.read_table(filtered_output).sort_by("year")
+            # Keep the citation byline and both fallback bylines. Drop the
+            # empty array without a fallback and all unknown byline counts.
+            self.assertTrue(filtered.equals(result.take([0, 1, 6])))
+            self.assertEqual(filtered.schema.metadata[b"author_filter"], b"author_count > 0")
+            self.assertEqual(list(scratch.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {
+                citation_path, authors_path, diversity_path, fields_path, dictionary_path,
+                output, parallel, filtered_output, scratch,
+            })
+
         original_columns = ["doi", "authors", "year"]
         self.assertEqual(result.select(original_columns).to_pylist(), citations.select(original_columns).to_pylist())
         self.assertEqual(result.column_names, citations.column_names + [
@@ -87,14 +109,14 @@ class MergeStudyDataTest(unittest.TestCase):
 
     def test_paper_merge_rejects_duplicate_normalized_diversity_dois(self):
         """A paper must have a single diversity row after DOI normalization."""
-        doi = "10.1234/paper"
+        doi = "10.1234/missing-byline"
         citations = pa.table({
-            "doi": [doi], "authors": ["[]"],
-            "supporting": [0], "contradicting": [0], "mentioning": [0], "total": [0],
+            "doi": ["10.1234/paper", doi], "authors": ["[]", "[]"],
+            "supporting": [0, 0], "contradicting": [0, 0], "mentioning": [0, 0], "total": [0, 0],
         })
         authors = pa.table({"doi": [doi], "author_position": [1]})
         diversity = pa.table({
-            "doi": [doi, "https://doi.org/10.1234/PAPER"],
+            "doi": [doi, f"https://doi.org/{doi.upper()}"],
             "gender_blau": [0.0, 1.0],
             "ethnicity_blau": [1.0, 0.0],
         })
@@ -110,6 +132,7 @@ class MergeStudyDataTest(unittest.TestCase):
             fields_path = root / "fields.parquet"
             dictionary_path = root / "openalex_fields.csv"
             output = root / "study_data.parquet"
+            scratch = root / "scratch"
             pq.write_table(citations, citation_path)
             pq.write_table(authors, authors_path)
             pq.write_table(diversity, diversity_path)
@@ -121,8 +144,10 @@ class MergeStudyDataTest(unittest.TestCase):
 
             with self.assertRaisesRegex(duckdb.InvalidInputException, "Duplicate DOI in diversity input"):
                 merge_study_data(citation_path, diversity_path, fields_path, dictionary_path, output,
-                                 authors=authors_path, partitions=3, partitions_per_pass=1, threads=1)
+                                 authors=authors_path, partitions=3, partitions_per_pass=3,
+                                 threads=2, workers=2, scratch_dir=scratch)
 
             self.assertEqual(set(root.iterdir()), {
-                citation_path, authors_path, diversity_path, fields_path, dictionary_path,
+                citation_path, authors_path, diversity_path, fields_path, dictionary_path, scratch,
             })
+            self.assertEqual(list(scratch.iterdir()), [])

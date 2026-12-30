@@ -5,20 +5,25 @@ The citation DOI defines the study population. Use its byline when present
 and the OpenAlex byline when the citation byline is empty or unreadable.
 An empty byline in both inputs contributes zero positions.
 
-Each pass stages a disjoint range of normalized DOI buckets. Resolve one
-bucket at a time so that only the relevant ORCID variants are held in Python.
+Each pass stages a disjoint range of normalized DOI buckets once. Workers
+resolve separate buckets and write temporary Parquet files. The main
+process copies their rows into the final file in bucket order.
 Keep the evidence for given and family names separately because an expanded
 given name and a publication surname often come from different observations.
 Retain conflicts for review. A conflict blocks classification unless both
 components of a complete name came directly from the citation byline.
 Screen the selected names before measuring completeness. Clear malformed
 components and non-person names while retaining their byline positions.
+Keep one position per DOI and ORCID after screening. Prefer fuller names
+and break ties using a seeded random rank. Keep the survivor's position.
 """
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
+from multiprocessing import get_context
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -33,6 +38,8 @@ if __package__:
 else:
     from lib import doi, duckdb_batches, names
 
+
+DEFAULT_ORCID_SEED = 29867
 
 OUTPUT_SCHEMA = pa.schema([
     ("doi", pa.string()),
@@ -350,11 +357,12 @@ def merge_byline(citations, byline, lookup):
         yield i + 1, rule, resolve_position(citation, row, lookup)
 
 
-def register_macros(db, partitions):
+def register_macros(db, partitions, seed=DEFAULT_ORCID_SEED):
     """Register DOI, ORCID and name quality rules used by the merge."""
     doi.register_doi_macros(db, partitions)
     names.register_name_macros(db)
     db.execute("SET VARIABLE initials_pattern = ?", [names.INITIALS])
+    db.execute("SET VARIABLE orcid_deduplication_seed = ?", [seed])
     # Use explicit non-person bylines and organization terms. Avoid
     # restricting names to a script or treating common names such as Na
     # as placeholders after a case conversion.
@@ -389,6 +397,25 @@ def register_macros(db, partitions):
                 || '(?:$|[^\p{L}\p{M}])'
             )
         );
+        CREATE TEMP MACRO screen_author_names(source_table) AS TABLE
+            WITH checked AS (
+                SELECT *,
+                       invalid_name_component(given) AS invalid_given,
+                       invalid_name_component(family) AS invalid_family,
+                       nonperson_byline(concat_ws(' ', given, family)) AS nonperson
+                FROM query_table(source_table)
+            )
+            SELECT doi, author_position, orcid, orcid_source, match_rule, conflict,
+                   CASE WHEN NOT (nonperson OR invalid_given) THEN given END AS given,
+                   CASE WHEN NOT (nonperson OR invalid_family) THEN family END AS family,
+                   CASE WHEN NOT (nonperson OR invalid_given) THEN given_source END AS given_source,
+                   CASE WHEN NOT (nonperson OR invalid_family) THEN family_source END AS family_source,
+                   CASE WHEN nonperson THEN 'non_person_byline'
+                        WHEN invalid_given AND invalid_family THEN 'invalid_given_and_family'
+                        WHEN invalid_given THEN 'invalid_given'
+                        WHEN invalid_family THEN 'invalid_family'
+                   END AS name_quality_issue
+            FROM checked;
     """)
 
 
@@ -565,8 +592,46 @@ def stage_merged(db, path, lookup, disk_paths):
             writer.write_table(pa.Table.from_pylist(rows, schema=schema))
 
 
+def find_orcid_duplicates(db, merged):
+    """Stage keys to drop, keeping one position per repeated ORCID within a paper."""
+    # A position with an ORCID always passes through stage_merged. The fast
+    # path for citation bylines without enrichment has no ORCID to compare.
+    db.execute("""
+        CREATE TEMP TABLE repeated_orcids AS
+        SELECT doi, orcid, count(*) AS positions
+        FROM read_parquet(?)
+        WHERE orcid IS NOT NULL
+        GROUP BY doi, orcid
+        HAVING count(*) > 1
+    """, [str(merged)]).fetchall()
+    [(removed, affected_dois)] = db.execute("""
+        SELECT coalesce(sum(positions - 1), 0), count(DISTINCT doi)
+        FROM repeated_orcids
+    """).fetchall()
+
+    # Rank only duplicates and apply the same name screen as the final writer.
+    # The seeded hash orders equal names independently of row or worker order.
+    db.execute("""
+        CREATE TEMP TABLE orcid_positions_to_remove AS
+        WITH candidates AS (
+            SELECT a.* FROM read_parquet(?) a SEMI JOIN repeated_orcids USING (doi, orcid)
+        )
+        SELECT doi, author_position
+        FROM screen_author_names('candidates')
+        QUALIFY row_number() OVER (
+            PARTITION BY doi, orcid
+            ORDER BY complete_name(given, family) DESC,
+                     ((given IS NOT NULL)::INTEGER + (family IS NOT NULL)::INTEGER) DESC,
+                     hash(getvariable('orcid_deduplication_seed')::BIGINT, doi, orcid, author_position),
+                     author_position
+        ) > 1
+    """, [str(merged)]).fetchall()
+    db.execute("DROP TABLE repeated_orcids")
+    return removed, affected_dois
+
+
 def write_bucket(db, writer, orcids, scratch, disk_paths):
-    """Validate the merged positions and compute completeness and conflict flags."""
+    """Validate, deduplicate, and write the selected positions for this bucket."""
     counts = Counter()
     papers, inputs, expected, empty, replaced = db.execute("""
         SELECT count(*), sum(copies), sum(positions), countif(positions = 0),
@@ -592,6 +657,8 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
     """, [str(path)]).fetchall()
     if invalid:
         raise ValueError(f"Author positions do not reconcile for {invalid[0][0]}")
+    removed, affected_dois = find_orcid_duplicates(db, path)
+    counts.update(duplicate_orcid_positions=removed, duplicate_orcid_dois=affected_dois)
 
     # Pass bylines without enrichment directly through DuckDB. Screen all
     # selected names together so both paths apply the same name quality rules.
@@ -610,24 +677,6 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
             FROM direct
             UNION ALL BY NAME
             SELECT * FROM read_parquet(?)
-        ), checked AS (
-            SELECT *,
-                   invalid_name_component(given) AS invalid_given,
-                   invalid_name_component(family) AS invalid_family,
-                   nonperson_byline(concat_ws(' ', given, family)) AS nonperson
-            FROM combined
-        ), screened AS (
-            SELECT doi, author_position, orcid, orcid_source, match_rule, conflict,
-                   CASE WHEN NOT (nonperson OR invalid_given) THEN given END AS given,
-                   CASE WHEN NOT (nonperson OR invalid_family) THEN family END AS family,
-                   CASE WHEN NOT (nonperson OR invalid_given) THEN given_source END AS given_source,
-                   CASE WHEN NOT (nonperson OR invalid_family) THEN family_source END AS family_source,
-                   CASE WHEN nonperson THEN 'non_person_byline'
-                        WHEN invalid_given AND invalid_family THEN 'invalid_given_and_family'
-                        WHEN invalid_given THEN 'invalid_given'
-                        WHEN invalid_family THEN 'invalid_family'
-                   END AS name_quality_issue
-            FROM checked
         )
         SELECT doi, author_position, given, family, orcid,
                complete_name(given, family) AS name_complete,
@@ -640,7 +689,8 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
                    AND family_source IS NOT DISTINCT FROM 'citations'
                ) AS classification_blocked,
                name_quality_issue
-        FROM screened
+        FROM screen_author_names('combined')
+        ANTI JOIN orcid_positions_to_remove USING (doi, author_position)
     """, params=[str(path)]).to_arrow_reader(65_536) as reader:
         for batch in reader:
             duckdb_batches.check_disk_space(*disk_paths)
@@ -650,14 +700,15 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
             counts["conflicts"] += batch.column("conflict").true_count
             counts["blocked_conflicts"] += batch.column("classification_blocked").true_count
             counts["screened_names"] += batch.num_rows - batch.column("name_quality_issue").null_count
-    if counts["written"] != expected:
-        raise ValueError("Output count differs from the sum of selected byline lengths")
+    if counts["written"] + removed != expected:
+        raise ValueError("Output positions and ORCID removals do not reconcile with byline lengths")
     path.unlink()
+    db.execute("DROP TABLE orcid_positions_to_remove")
     db.execute("DROP TABLE papers")
     return counts
 
 
-def output_schema(citations, openalex, orcids):
+def output_schema(citations, openalex, orcids, seed=DEFAULT_ORCID_SEED):
     """Validate the input columns and document the study choices in the footer."""
     metadata = {
         "row_grain": "Normalized citation DOI and one-based author position",
@@ -668,6 +719,12 @@ def output_schema(citations, openalex, orcids):
         "conflict": "Contradictory name or ID evidence encountered during resolution",
         "classification_blocked": "Conflict unless both components of a complete name came from citations",
         "name_quality_issue": "Malformed selected name components or a non-person byline cleared after selection",
+        "orcid_deduplication_rule": (
+            "One position per DOI and ORCID. Prefer complete names, then populated components, "
+            "then seeded DuckDB hash. Preserve original positions."
+        ),
+        "orcid_deduplication_seed": str(seed),
+        "orcid_deduplication_duckdb_version": duckdb.__version__,
     }
     inputs = [
         ("citations", citations, ["doi", "authors"]),
@@ -699,14 +756,74 @@ def output_schema(citations, openalex, orcids):
     return OUTPUT_SCHEMA.with_metadata(metadata)
 
 
+def write_staged_partition(db, writer, index, staged, scratch, orcids, disk_paths):
+    """Read, resolve, and release the staged files for one DOI partition."""
+    folder = f"bucket={index}"
+    citation_files = sorted((staged / "citations" / folder).glob("*.parquet"))
+    openalex_files = sorted((staged / "openalex" / folder).glob("*.parquet"))
+    duckdb_batches.check_disk_space(*disk_paths)
+    prepare_papers(db, list(map(str, citation_files)), list(map(str, openalex_files)))
+    for path in citation_files + openalex_files:
+        path.unlink()
+    return write_bucket(db, writer, orcids, scratch, disk_paths)
+
+
+def write_partition_file(index, staged, orcids, schema, partitions, disk_paths, memory_limit, threads, seed):
+    """Resolve a partition in a worker with its own DuckDB and scratch space."""
+    with TemporaryDirectory(dir=staged, prefix=f"worker-{index}-") as directory, duckdb.connect() as db:
+        scratch = Path(directory)
+        duckdb_batches.configure_connection(db, scratch, memory_limit, threads)
+        register_macros(db, partitions, seed)
+        part = staged / f"resolved-{index}.parquet"
+        with pq.ParquetWriter(part, schema, compression="zstd") as writer:
+            return write_staged_partition(db, writer, index, staged, scratch, orcids, disk_paths)
+
+
+def write_parallel_pass(writer, schema, indices, staged, orcids, partitions,
+                        disk_paths, memory_limit, threads, workers, seed):
+    """Combine worker files in bucket order and keep only a few on disk at once."""
+    counts = Counter()
+    pending = deque()
+
+    def collect(index, future):
+        part_counts = future.result()
+        part = staged / f"resolved-{index}.parquet"
+        with pq.ParquetFile(part) as source:
+            if (source.metadata.num_rows != part_counts["written"]
+                    or not source.schema_arrow.equals(schema, check_metadata=True)):
+                raise ValueError(f"Unexpected author output count or schema for partition {index + 1}")
+            for batch in source.iter_batches(batch_size=65_536, use_threads=False):
+                duckdb_batches.check_disk_space(*disk_paths)
+                writer.write_batch(batch)
+        part.unlink()
+        counts.update(part_counts)
+        print(f"Partition {index + 1} finished. Wrote {part_counts['written']:,} positions.", flush=True)
+
+    # Spawn workers so they open their own DuckDB and Arrow state. The pool
+    # finishes before the caller removes the pass directory, even on failure.
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        for index in indices:
+            if len(pending) == workers:
+                collect(*pending.popleft())
+            future = pool.submit(write_partition_file, index, staged, orcids, schema,
+                                 partitions, disk_paths, memory_limit, threads, seed)
+            pending.append((index, future))
+        while pending:
+            collect(*pending.popleft())
+    return counts
+
+
 def merge_authors(citations, openalex, orcids, output, *, partitions=256,
-                  partitions_per_pass=32, threads=4, memory_limit="4GB", scratch_dir=None):
+                  partitions_per_pass=32, threads=4, memory_limit="4GB", scratch_dir=None,
+                  workers=2, seed=DEFAULT_ORCID_SEED):
     """Publish a single validated file and remove staging data on success or failure."""
-    if min(partitions, partitions_per_pass, threads) < 1:
-        raise ValueError("Partition counts and threads must be positive")
+    if min(partitions, partitions_per_pass, threads, workers) < 1:
+        raise ValueError("Partition counts, threads, and workers must be positive")
+    if not -(2**63) <= seed < 2**63:
+        raise ValueError("Seed must fit in a signed 64-bit integer")
     if output.exists():
         raise FileExistsError(f"Output already exists at {output}. Choose a new --output path.")
-    schema = output_schema(citations, openalex, orcids)
+    schema = output_schema(citations, openalex, orcids, seed)
     output.parent.mkdir(parents=True, exist_ok=True)
     scratch_parent = scratch_dir or output.parent
     scratch_parent.mkdir(parents=True, exist_ok=True)
@@ -719,28 +836,52 @@ def merge_authors(citations, openalex, orcids, output, *, partitions=256,
             for first in range(0, partitions, partitions_per_pass):
                 end = min(first + partitions_per_pass, partitions)
                 print(f"Processing DOI partitions {first + 1}–{end} of {partitions}.", flush=True)
-                with TemporaryDirectory(dir=scratch_parent) as directory, duckdb.connect() as db:
+                with TemporaryDirectory(dir=scratch_parent) as directory:
                     scratch = Path(directory)
-                    duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
-                    register_macros(db, partitions)
-                    if first == 0:
-                        expected_inputs, = db.execute("""
-                            SELECT count(*) FROM read_parquet(?) WHERE normalize_doi(doi) IS NOT NULL
-                        """, [str(citations)]).fetchall()[0]
-                    stage_pass(db, citations, openalex, scratch, disk_paths)
-                    for index in range(first, end):
-                        folder = f"bucket={index}"
-                        citation_files = sorted((scratch / "citations" / folder).glob("*.parquet"))
-                        oa_files = sorted((scratch / "openalex" / folder).glob("*.parquet"))
-                        if citation_files:
-                            duckdb_batches.check_disk_space(*disk_paths)
-                            prepare_papers(db, list(map(str, citation_files)), list(map(str, oa_files)))
-                        for path in citation_files + oa_files:
-                            path.unlink()
-                        if citation_files:
-                            counts.update(write_bucket(db, writer, orcids, scratch, disk_paths))
-                            print(f"Partition {index + 1} finished. Wrote {counts['written']:,} "
-                                  f"positions so far.", flush=True)
+                    with duckdb.connect() as db:
+                        duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
+                        register_macros(db, partitions, seed)
+                        if first == 0:
+                            expected_inputs, = db.execute("""
+                                SELECT count(*) FROM read_parquet(?) WHERE normalize_doi(doi) IS NOT NULL
+                            """, [str(citations)]).fetchall()[0]
+                        stage_pass(db, citations, openalex, scratch, disk_paths)
+                        indices = []
+                        for index in range(first, end):
+                            folder = f"bucket={index}"
+                            if any((scratch / "citations" / folder).glob("*.parquet")):
+                                indices.append(index)
+                            else:
+                                for path in (scratch / "openalex" / folder).glob("*.parquet"):
+                                    path.unlink()
+                        active_workers = min(workers, len(indices))
+                        if active_workers <= 1:
+                            # A serial run can write straight to the final
+                            # writer without making a partition output file.
+                            for index in indices:
+                                part_counts = write_staged_partition(
+                                    db, writer, index, scratch, scratch, orcids, disk_paths
+                                )
+                                counts.update(part_counts)
+                                print(f"Partition {index + 1} finished. "
+                                      f"Wrote {part_counts['written']:,} positions.", flush=True)
+                        else:
+                            [(memory_bytes,)] = db.execute(
+                                "SELECT try(parse_formatted_bytes(?))", [memory_limit]
+                            ).fetchall()
+                    if active_workers > 1:
+                        # Close the staging connection before workers use
+                        # the shared DuckDB thread and memory budgets.
+                        worker_memory = (f"{memory_bytes // active_workers}B"
+                                         if memory_bytes is not None else memory_limit)
+                        worker_threads = max(1, threads // active_workers)
+                        print(f"Resolving {len(indices):,} partitions with {active_workers} workers "
+                              f"using {worker_threads} DuckDB threads and a {worker_memory} "
+                              "DuckDB memory limit each.", flush=True)
+                        counts.update(write_parallel_pass(
+                            writer, schema, indices, scratch, orcids, partitions,
+                            disk_paths, worker_memory, worker_threads, active_workers, seed
+                        ))
         if counts["inputs"] != expected_inputs:
             raise ValueError("Staged DOI counts differ from the citation rows with nonblank DOIs")
         with pq.ParquetFile(partial) as result:
@@ -752,6 +893,8 @@ def merge_authors(citations, openalex, orcids, output, *, partitions=256,
           f"{counts['complete']:,} complete names, {counts['conflicts']:,} flagged conflicts. "
           f"{counts['conflicts'] - counts['blocked_conflicts']:,} conflicts had complete citation names. "
           f"Cleared malformed or non-person names at {counts['screened_names']:,} positions. "
+          f"Removed {counts['duplicate_orcid_positions']:,} repeated ORCID positions "
+          f"on {counts['duplicate_orcid_dois']:,} DOIs. "
           f"Of {counts['papers']:,} DOIs, {counts['replaced']:,} used OpenAlex bylines and "
           f"{counts['empty']:,} had no positions. Collapsed "
           f"{counts['inputs'] - counts['papers']:,} duplicate citation rows.", flush=True)
@@ -766,8 +909,14 @@ def main():
     parser.add_argument("--partitions", type=int, default=256)
     parser.add_argument("--partitions-per-pass", type=int, default=32,
                         help="Lower this to reduce scratch use at the cost of more input scans")
-    parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--memory-limit", default="4GB")
+    parser.add_argument("--workers", type=int, default=2,
+                        help="DOI partitions to resolve concurrently (default 2, or 1 for serial output)")
+    parser.add_argument("--seed", type=int, default=DEFAULT_ORCID_SEED,
+                        help="ORCID tie-breaking seed (default %(default)s)")
+    parser.add_argument("--threads", type=int, default=4,
+                        help="DuckDB threads for staging, divided among active workers with at least one each")
+    parser.add_argument("--memory-limit", default="4GB",
+                        help="DuckDB buffer limit for staging, divided among active workers")
     parser.add_argument("--scratch-dir", type=Path)
     args = parser.parse_args()
     merge_authors(**vars(args))

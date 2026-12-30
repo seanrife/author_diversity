@@ -75,3 +75,27 @@ class ClassifyAuthorGenderTest(unittest.TestCase):
         self.assertEqual(result.column("gender_estimate").to_pylist(), ["gf"])
         self.assertEqual(result.schema.metadata[b"eligibility"],
                          b"name_complete = true AND classification_blocked = false")
+
+    def test_multiple_workers_preserve_serial_results_and_input_order(self):
+        # Twelve rows and one-row batches give three jobs. The middle job
+        # has no eligible rows. The input keys are intentionally out of order.
+        authors = pa.table({
+            "doi": ["10.1234/second"] * 4 + ["10.1234/third"] * 4 + ["10.1234/first"] * 4,
+            "author_position": [4, 2, 1, 3] * 3,
+            "given": ["Julia", "Robin", "Morgan", "Unknownname"] * 3,
+            "name_complete": [True, True, True, False] + [False] * 4 + [True] * 4,
+            "classification_blocked": [False, True, False, False] + [False] * 4 + [False, None, False, False],
+        })
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_path = root / "authors.parquet"
+            serial = root / "serial.parquet"
+            parallel = root / "parallel.parquet"
+            pq.write_table(authors, input_path, row_group_size=2)
+            classify_authors(input_path, serial, batch_rows=1, workers=1)
+            classify_authors(input_path, parallel, batch_rows=1, workers=3)
+
+            result = pq.read_table(parallel)
+            self.assertTrue(pq.read_table(serial).equals(result, check_metadata=True))
+            self.assertEqual(result.column("author_position").to_pylist(), [4, 1, 4, 1, 3])
+            self.assertEqual(set(root.iterdir()), {input_path, serial, parallel})

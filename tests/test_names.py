@@ -282,11 +282,36 @@ class AuthorMergeTest(unittest.TestCase):
                 "byline_compatible": [None, None, False],
             }), orcids)
             merge_authors(citations, openalex, orcids, output, partitions=3,
-                          partitions_per_pass=1, threads=1)
+                          partitions_per_pass=1, threads=1, workers=1)
             result = pq.read_table(output)
             self.assertEqual(set(root.iterdir()), {citations, openalex, orcids, output})
             with self.assertRaises(FileExistsError):
                 merge_authors(citations, openalex, orcids, output)
+
+            # Stage both nonempty DOI buckets in one pass so both workers
+            # contribute to the same single-file output.
+            parallel_output = root / "parallel.parquet"
+            scratch = root / "scratch"
+            merge_authors(citations, openalex, orcids, parallel_output, partitions=3,
+                          partitions_per_pass=3, threads=2, workers=2, scratch_dir=scratch)
+            parallel = pq.read_table(parallel_output)
+            keys = [("doi", "ascending"), ("author_position", "ascending")]
+            self.assertTrue(result.sort_by(keys).equals(parallel.sort_by(keys), check_metadata=True))
+            self.assertEqual(list(scratch.iterdir()), [])
+
+            # A duplicate OpenAlex position aborts one worker while the
+            # other has a valid partition ready to write.
+            openalex_rows = pq.read_table(openalex)
+            invalid_openalex = root / "duplicate_openalex.parquet"
+            failed_output = root / "failed.parquet"
+            pq.write_table(pa.concat_tables([openalex_rows, openalex_rows.slice(0, 1)]), invalid_openalex)
+            with self.assertRaisesRegex(ValueError, "Duplicate or missing OpenAlex author position"):
+                merge_authors(citations, invalid_openalex, orcids, failed_output, partitions=3,
+                              partitions_per_pass=3, threads=2, workers=2, scratch_dir=scratch)
+            self.assertEqual(list(scratch.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {
+                citations, openalex, invalid_openalex, orcids, output, parallel_output, scratch,
+            })
 
         rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
         self.assertEqual(result.num_rows, 7)
@@ -402,3 +427,57 @@ class AuthorMergeTest(unittest.TestCase):
         self.assertIsNone(orcid_row["given_source"])
         self.assertIsNone(orcid_row["given"])
         self.assertFalse(orcid_row["name_complete"])
+
+    def test_merge_keeps_one_position_per_orcid_after_screening_names(self):
+        repeated = "0000-0002-1825-0097"
+        partial = "0000-0002-9193-0777"
+        citation_doi, openalex_doi = "10.1/abc", "10.1/empty"
+        byline = [
+            {"given": "J.", "family": "Doe", "orcid": repeated},
+            {"given": "Jane", "family": "Doe", "orcid": repeated},
+            {"given": "Ada", "family": "Lovelace"},
+            {"given": "Ada", "family": "Lovelace"},
+            {"given": "Nan�y", "family": "Li", "orcid": partial},
+            {"given": "N.", "family": "Li", "orcid": partial},
+        ]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            citations = root / "citations.parquet"
+            openalex = root / "openalex_authors.parquet"
+            orcids = root / "orcids.parquet"
+            serial = root / "serial.parquet"
+            parallel = root / "parallel.parquet"
+            pq.write_table(pa.table({
+                "doi": [citation_doi, openalex_doi],
+                "authors": [json.dumps(byline), "[]"],
+            }), citations)
+            pq.write_table(pa.table({
+                "doi": [openalex_doi, openalex_doi],
+                "author_position": [1, 2],
+                "raw_author_name": ["Jane Doe", "Janet Doe"],
+                "author_display_name": ["Jane Doe", "Janet Doe"],
+                "raw_orcid": [repeated, repeated],
+                "author_orcid": [repeated, repeated],
+            }), openalex)
+            pq.write_table(pa.Table.from_batches([], schema=OUTPUT_SCHEMA), orcids)
+            merge_authors(citations, openalex, orcids, serial, partitions=3,
+                          partitions_per_pass=1, workers=1, threads=1, seed=42)
+            merge_authors(citations, openalex, orcids, parallel, partitions=3,
+                          partitions_per_pass=3, workers=2, threads=2, seed=42)
+            result = pq.read_table(parallel)
+            keys = [("doi", "ascending"), ("author_position", "ascending")]
+            self.assertTrue(result.sort_by(keys).equals(pq.read_table(serial).sort_by(keys), check_metadata=True))
+            self.assertEqual(set(root.iterdir()), {citations, openalex, orcids, serial, parallel})
+
+        rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
+        self.assertEqual(result.num_rows, 5)
+        self.assertEqual({pos for (paper, pos) in rows if paper == citation_doi}, {2, 3, 4, 6})
+        self.assertTrue(rows[citation_doi, 2]["name_complete"])
+        self.assertEqual(rows[citation_doi, 2]["orcid"], repeated)
+        self.assertIsNone(rows[citation_doi, 3]["orcid"])
+        self.assertIsNone(rows[citation_doi, 4]["orcid"])
+        self.assertEqual(rows[citation_doi, 6]["given"], "N.")
+        [(position, tied)] = [(pos, row) for (paper, pos), row in rows.items() if paper == openalex_doi]
+        self.assertIn(position, (1, 2))
+        self.assertEqual(tied["orcid"], repeated)
+        self.assertEqual(result.schema.metadata[b"orcid_deduplication_seed"], b"42")

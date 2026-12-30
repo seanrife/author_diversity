@@ -1,24 +1,29 @@
 """Join citation, diversity, and OpenAlex field data into study_data.parquet.
 
-Keep one row for every input citation row. Preserve the original DOI and
+By default, keep one row for every input citation row. Preserve the original DOI and
 use its normalized form for matching. Missing enrichment stays null.
 Set all four citation counts to zero when none are recorded for the DOI.
 Count every position in a nonempty citation byline, including positions
 without names. Fall back to the positions in authors.parquet for an empty
-or unreadable byline and record which file supplied the count.
+or unreadable byline and record which file supplied the count. Optionally
+drop rows that still have a zero or missing author count after the fallback.
 
-Stage only a range of DOI partitions at a time. Process and discard each
-staged partition before starting the next range. The final output needs
-room for the original citation columns as well as the new columns.
+Stage only a range of DOI partitions at a time. With multiple workers,
+each joins a separate partition and writes a temporary Parquet file.
+The main process combines these into a single export in partition order.
 """
 
 import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 import csv
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 if __package__:
@@ -160,9 +165,10 @@ def create_lookups(db, diversity_files, field_files, author_count_files):
 
 
 def write_bucket(db, writer, schema, citation_files, diversity_files, field_files,
-                 author_count_files, disk_paths):
-    """Write citation counts and optional enrichment for one bucket."""
+                 author_count_files, disk_paths, *, drop_no_authors):
+    """Write one bucket and return row counts before and after author filtering."""
     create_lookups(db, diversity_files, field_files, author_count_files)
+    joined = 0
     written = 0
     # Preserve all-null rows for repeated DOIs that have recorded counts on
     # another row. An unkeyed row can only use its own citation counts.
@@ -199,6 +205,13 @@ def write_bucket(db, writer, schema, citation_files, diversity_files, field_file
     """, params=[citation_files, citation_files]).to_arrow_reader(65_536) as reader:
         for batch in reader:
             duckdb_batches.check_disk_space(*disk_paths)
+            # Count every joined row first so filtering cannot hide a join error.
+            joined += batch.num_rows
+            if drop_no_authors:
+                has_authors = pc.greater(batch.column("author_count"), 0)
+                batch = batch.filter(has_authors, null_selection_behavior="drop")
+                if batch.num_rows == 0:
+                    continue
             if not batch.schema.equals(schema):
                 batch = batch.cast(schema)
             writer.write_batch(batch)
@@ -206,16 +219,77 @@ def write_bucket(db, writer, schema, citation_files, diversity_files, field_file
     db.execute("DROP TABLE diversity_lookup")
     db.execute("DROP TABLE field_lookup")
     db.execute("DROP TABLE author_count_lookup")
-    return written
+    return joined, written
+
+
+def write_staged_bucket(db, writer, schema, bucket, stages, disk_paths, *, drop_no_authors):
+    """Join one DOI partition and release its staged inputs."""
+    file_groups = [
+        sorted(str(path) for path in (folder / bucket.name).glob("*.parquet"))
+        for folder in stages
+    ]
+    counts = write_bucket(db, writer, schema, *file_groups, disk_paths, drop_no_authors=drop_no_authors)
+    for files in file_groups:
+        for path in files:
+            Path(path).unlink()
+    return counts
+
+
+def write_partition_file(bucket, stages, part, schema, dictionary, disk_paths, memory_limit, threads, *,
+                         drop_no_authors):
+    """Join and write one partition with an independent DuckDB connection."""
+    with TemporaryDirectory(dir=part.parent) as directory, duckdb.connect() as db:
+        duckdb_batches.configure_connection(db, Path(directory), memory_limit, threads)
+        db.register("field_dictionary", dictionary)
+        duckdb_batches.check_disk_space(*disk_paths)
+        with pq.ParquetWriter(part, schema, compression="snappy") as writer:
+            return write_staged_bucket(db, writer, schema, bucket, stages, disk_paths,
+                                       drop_no_authors=drop_no_authors)
+
+
+def write_parallel_pass(buckets, stages, scratch, writer, schema, dictionary, disk_paths, *,
+                        workers, memory_limit, threads, drop_no_authors):
+    """Combine parts in partition order with at most one queued part per worker."""
+    joined = 0
+    written = 0
+    pending = deque()
+
+    def collect(part, future):
+        nonlocal joined, written
+        part_joined, part_written = future.result()
+        with pq.ParquetFile(part) as source:
+            if (source.metadata.num_rows != part_written
+                    or not source.schema_arrow.equals(schema, check_metadata=True)):
+                raise ValueError(f"Unexpected merged output schema or row count in {part.name}")
+            for batch in source.iter_batches(batch_size=65_536, use_threads=False):
+                duckdb_batches.check_disk_space(*disk_paths)
+                writer.write_batch(batch)
+        part.unlink()
+        joined += part_joined
+        written += part_written
+
+    # Close the workers before the caller cleans up this pass, including
+    # when one of the joins rejects duplicate or conflicting data.
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        for bucket in buckets:
+            if len(pending) == workers:
+                collect(*pending.popleft())
+            part = scratch / f"{bucket.name}.parquet"
+            future = pool.submit(write_partition_file, bucket, stages, part, schema, dictionary,
+                                 disk_paths, memory_limit, threads, drop_no_authors=drop_no_authors)
+            pending.append((part, future))
+        while pending:
+            collect(*pending.popleft())
+    return joined, written
 
 
 def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
                      authors=Path("outputs/authors.parquet"),
                      partitions=128, partitions_per_pass=32, memory_limit="4GB",
-                     threads=4, scratch_dir=None):
+                     threads=4, scratch_dir=None, workers=1, drop_no_authors=False):
     """Write a validated output without overwriting inputs or a previous export."""
-    if min(partitions, partitions_per_pass, threads) < 1:
-        raise ValueError("Partition counts and threads must be positive")
+    if min(partitions, partitions_per_pass, threads, workers) < 1:
+        raise ValueError("Partition counts, threads, and workers must be positive")
     if output.exists():
         raise FileExistsError(f"Output already exists at {output}")
     text_types = (pa.string(), pa.large_string())
@@ -254,6 +328,7 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
             "Nonempty citation byline length, else count positions in authors input. "
             "Without a match, use zero for an empty array and null for missing or unreadable bylines."
         ),
+        "author_filter": "author_count > 0" if drop_no_authors else "All citation rows",
     })
     if snapshot := (fields_schema.metadata or {}).get(b"openalex_snapshot_date"):
         metadata["openalex_snapshot_date"] = snapshot
@@ -264,6 +339,7 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
     scratch_parent.mkdir(parents=True, exist_ok=True)
     disk_paths = (output.parent, scratch_parent)
     duckdb_batches.check_disk_space(*disk_paths)
+    joined = 0
     written = 0
     with TemporaryDirectory(dir=output.parent) as publishing:
         partial = Path(publishing) / output.name
@@ -271,54 +347,75 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
             for first in range(0, partitions if citation_rows else 0, partitions_per_pass):
                 end = min(first + partitions_per_pass, partitions)
                 print(f"Staging DOI partitions {first + 1}–{end} of {partitions}.", flush=True)
-                with TemporaryDirectory(dir=scratch_parent) as directory, duckdb.connect() as db:
+                with TemporaryDirectory(dir=scratch_parent) as directory:
                     scratch = Path(directory)
-                    duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
-                    doi.register_doi_macros(db, partitions)
-                    db.register("field_dictionary", dictionary)
-                    # Non-array JSON has no byline length. An empty array has
-                    # length zero and remains distinguishable from malformed JSON.
-                    db.execute("""
-                        CREATE TEMP MACRO byline_length(byline) AS CASE
-                            WHEN json_type(try_cast(byline AS JSON)) = 'ARRAY'
-                            THEN json_array_length(try_cast(byline AS JSON))::BIGINT
-                        END
-                    """)
                     citation_stage = scratch / "citations"
                     diversity_stage = scratch / "diversity"
                     field_stage = scratch / "fields"
                     author_count_stage = scratch / "author_counts"
-                    duckdb_batches.check_disk_space(*disk_paths)
-                    staged = stage_source(db, citations, citation_stage,
-                                          "*, byline_length(authors) AS citation_author_count",
-                                          keep_unkeyed=True)
-                    if not staged:
-                        continue
-                    duckdb_batches.check_disk_space(*disk_paths)
-                    stage_source(db, diversity, diversity_stage, "gender_blau, ethnicity_blau")
-                    duckdb_batches.check_disk_space(*disk_paths)
-                    stage_source(db, fields, field_stage, "field_id", condition="field_id IS NOT NULL")
-                    duckdb_batches.check_disk_space(*disk_paths)
-                    stage_author_counts(db, authors, citation_stage, author_count_stage)
-                    pass_rows = 0
-                    for bucket in sorted(citation_stage.glob("bucket=*")):
-                        file_groups = [
-                            sorted(str(path) for path in (folder / bucket.name).glob("*.parquet"))
-                            for folder in (citation_stage, diversity_stage, field_stage, author_count_stage)
-                        ]
-                        pass_rows += write_bucket(db, writer, schema, *file_groups, disk_paths)
-                        for files in file_groups:
-                            for path in files:
-                                Path(path).unlink()
-                    if pass_rows != staged:
+                    stages = (citation_stage, diversity_stage, field_stage, author_count_stage)
+                    with duckdb.connect() as db:
+                        duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
+                        doi.register_doi_macros(db, partitions)
+                        # Non-array JSON has no byline length. An empty array
+                        # has length zero and remains distinguishable from it.
+                        db.execute("""
+                            CREATE TEMP MACRO byline_length(byline) AS CASE
+                                WHEN json_type(try_cast(byline AS JSON)) = 'ARRAY'
+                                THEN json_array_length(try_cast(byline AS JSON))::BIGINT
+                            END
+                        """)
+                        duckdb_batches.check_disk_space(*disk_paths)
+                        staged = stage_source(db, citations, citation_stage,
+                                              "*, byline_length(authors) AS citation_author_count",
+                                              keep_unkeyed=True)
+                        if not staged:
+                            continue
+                        duckdb_batches.check_disk_space(*disk_paths)
+                        stage_source(db, diversity, diversity_stage, "gender_blau, ethnicity_blau")
+                        duckdb_batches.check_disk_space(*disk_paths)
+                        stage_source(db, fields, field_stage, "field_id", condition="field_id IS NOT NULL")
+                        duckdb_batches.check_disk_space(*disk_paths)
+                        stage_author_counts(db, authors, citation_stage, author_count_stage)
+                        buckets = sorted(citation_stage.glob("bucket=*"))
+                        active_workers = min(workers, len(buckets))
+                        if active_workers <= 1:
+                            db.register("field_dictionary", dictionary)
+                            pass_joined = 0
+                            pass_written = 0
+                            for bucket in buckets:
+                                bucket_joined, bucket_written = write_staged_bucket(
+                                    db, writer, schema, bucket, stages, disk_paths, drop_no_authors=drop_no_authors
+                                )
+                                pass_joined += bucket_joined
+                                pass_written += bucket_written
+                        else:
+                            [(memory_bytes,)] = db.execute(
+                                "SELECT try(parse_formatted_bytes(?))", [memory_limit]
+                            ).fetchall()
+                    if active_workers > 1:
+                        # Release the staging connection before sharing its
+                        # DuckDB memory and threads among the workers.
+                        worker_memory = memory_limit if memory_bytes is None else f"{memory_bytes // active_workers}B"
+                        worker_threads = max(1, threads // active_workers)
+                        print(f"Joining {len(buckets):,} partitions with {active_workers} workers.", flush=True)
+                        pass_joined, pass_written = write_parallel_pass(
+                            buckets, stages, scratch, writer, schema, dictionary, disk_paths,
+                            workers=active_workers, memory_limit=worker_memory, threads=worker_threads,
+                            drop_no_authors=drop_no_authors,
+                        )
+                    if pass_joined != staged:
                         raise ValueError("DOI joins changed the number of citation rows in the pass")
-                    written += pass_rows
-                print(f"Wrote {written:,} of {citation_rows:,} citation rows.", flush=True)
+                    joined += pass_joined
+                    written += pass_written
+                print(f"Processed {joined:,} of {citation_rows:,} citation rows and wrote {written:,}.", flush=True)
         with pq.ParquetFile(partial) as result:
-            if (written != citation_rows or result.metadata.num_rows != citation_rows
+            if (joined != citation_rows or result.metadata.num_rows != written
                     or not result.schema_arrow.equals(schema, check_metadata=True)):
                 raise ValueError("Merged Parquet rows or schema do not match expectations")
         output.hardlink_to(partial)
+    if drop_no_authors:
+        print(f"Dropped {joined - written:,} citation rows with no author positions.", flush=True)
     print(f"Wrote {written:,} citation rows to {output}.", flush=True)
 
 
@@ -327,6 +424,8 @@ def main():
     parser.add_argument("--citations", type=Path, default=Path("inputs/citations.parquet"))
     parser.add_argument("--authors", type=Path, default=Path("outputs/authors.parquet"),
                         help="Merged author positions for DOIs without a usable citation byline")
+    parser.add_argument("--drop-no-authors", action="store_true",
+                        help="Discard rows with a zero or missing author count after checking both byline sources")
     parser.add_argument("--diversity", type=Path, default=Path("outputs/diversity.parquet"))
     parser.add_argument("--fields", type=Path, default=Path("outputs/doi_openalex_fields.parquet"))
     parser.add_argument("--field-dictionary", type=Path, default=Path("inputs/openalex_fields.csv"))
@@ -334,8 +433,12 @@ def main():
     parser.add_argument("--partitions", type=int, default=128)
     parser.add_argument("--partitions-per-pass", type=int, default=32,
                         help="Lower this to stage less data per scan")
-    parser.add_argument("--memory-limit", default="4GB")
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="DOI partitions joined concurrently (default 1)")
+    parser.add_argument("--memory-limit", default="4GB",
+                        help="DuckDB buffer limit for staging, divided among active workers")
+    parser.add_argument("--threads", type=int, default=4,
+                        help="DuckDB threads for staging, divided among active workers with at least one each")
     parser.add_argument("--scratch-dir", type=Path)
     merge_study_data(**vars(parser.parse_args()))
 

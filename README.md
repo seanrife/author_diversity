@@ -53,6 +53,10 @@ The output records `given`, `family`, and `orcid` with a separate source for eac
 
 Both demographic classifiers require a complete name. The `classification_blocked` flag determines which conflicts also exclude a position. A complete name taken directly from the citation byline can still be classified when a supplemental source disagrees.
 
+After screening the names, the merge keeps one position per ORCID within a DOI. It prefers complete names, then the most populated name components. A seeded random rank breaks ties. The default seed is `29867` and can be set with `--seed`. Surviving rows keep their original author positions.
+
+The author merge uses two worker processes by default. Each pass stages the citation and OpenAlex inputs once. Workers resolve separate DOI partitions and the main process combines their temporary files into one `authors.parquet`. Use `--workers 1` to write directly to the final file in a single process. The staging process uses the configured DuckDB `--threads` and `--memory-limit`. During parallel resolution the numeric memory limit and threads are divided among the workers, with at least one thread each. Python and PyArrow use additional memory. Temporary partition files and each worker's spill use `--scratch-dir` when supplied.
+
 ### OpenAlex field and work-ID maps
 
 ```bash

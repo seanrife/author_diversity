@@ -43,6 +43,16 @@ class ComputeDiversityTest(unittest.TestCase):
             result = pq.read_table(output)
             self.assertEqual(set(root.iterdir()), {gender_path, ethnicity_path, output})
 
+            # The same papers occupy three DOI partitions with the pinned
+            # DuckDB version, so a single pass can exercise two workers.
+            parallel = root / "parallel.parquet"
+            scratch = root / "scratch"
+            compute_diversity(gender_path, ethnicity_path, parallel, partitions=3,
+                              partitions_per_pass=3, threads=2, workers=2, scratch_dir=scratch)
+            self.assertTrue(result.sort_by("doi").equals(pq.read_table(parallel).sort_by("doi"),
+                                                        check_metadata=True))
+            self.assertEqual(list(scratch.iterdir()), [])
+
         expected = {
             # Two of three distinct gender pairs differ. The two authors
             # classified for ethnicity differ, including one without gender.
@@ -60,3 +70,34 @@ class ComputeDiversityTest(unittest.TestCase):
         }, expected)
         self.assertEqual(result.schema.field("gender_blau").type, pa.float64())
         self.assertEqual(result.schema.field("ethnicity_blau").type, pa.float64())
+
+    def test_parallel_failure_cleans_up_and_preserves_inputs(self):
+        gender = pa.table({
+            "doi": ["10.1234/partial", "10.1234/mixed", "10.1234/mixed"],
+            "author_position": [1, 2, 2],
+            "gender_estimate": ["gm", "gf", "gf"],
+        })
+        ethnicity = pa.table({
+            "doi": ["10.1234/partial"],
+            "author_position": [1],
+            "ethnicity_estimate": ["GreaterEuropean,British"],
+            "scored": [True],
+            "abstained": [False],
+        })
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            gender_path = root / "gender.parquet"
+            ethnicity_path = root / "ethnicity.parquet"
+            output = root / "diversity.parquet"
+            scratch = root / "scratch"
+            pq.write_table(gender, gender_path)
+            pq.write_table(ethnicity, ethnicity_path)
+
+            with self.assertRaisesRegex(ValueError, "multiple valid labels"):
+                compute_diversity(gender_path, ethnicity_path, output, partitions=3,
+                                  partitions_per_pass=3, threads=2, workers=2, scratch_dir=scratch)
+
+            self.assertEqual(set(root.iterdir()), {gender_path, ethnicity_path, scratch})
+            self.assertEqual(list(scratch.iterdir()), [])
+            self.assertTrue(pq.read_table(gender_path).equals(gender))
+            self.assertTrue(pq.read_table(ethnicity_path).equals(ethnicity))

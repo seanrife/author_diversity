@@ -8,9 +8,16 @@ ordinary Blau index by n/(n-1). Return null when n is less than two.
 Include a paper if any position has a valid label on either dimension.
 Use author positions internally to check for duplicate labels. Both
 input exports already use normalized DOIs.
+
+Each pass stages a disjoint range of DOI partitions once. With multiple
+workers, each resolves a separate partition and writes a temporary file.
+The main process combines the files into a single Parquet export.
 """
 
 import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -131,11 +138,64 @@ def write_bucket(db, files, writer, disk_paths):
     return written, labels
 
 
+def write_staged_bucket(db, bucket, writer, disk_paths):
+    """Calculate a staged partition and release its label files."""
+    files = sorted(bucket.glob("*.parquet"))
+    rows, labels = write_bucket(db, list(map(str, files)), writer, disk_paths)
+    for file in files:
+        file.unlink()
+    return rows, labels
+
+
+def write_partition_file(bucket, part, schema, disk_paths, memory_limit, threads):
+    """Calculate and write one partition with its own connection and spill directory."""
+    with TemporaryDirectory(dir=part.parent) as directory, duckdb.connect() as db:
+        duckdb_batches.configure_connection(db, Path(directory), memory_limit, threads)
+        duckdb_batches.check_disk_space(*disk_paths)
+        with pq.ParquetWriter(part, schema, compression="snappy") as writer:
+            return write_staged_bucket(db, bucket, writer, disk_paths)
+
+
+def write_parallel_pass(buckets, scratch, writer, schema, disk_paths, *,
+                        workers, memory_limit, threads):
+    """Combine parts in partition order with at most one queued part per worker."""
+    written = processed_labels = 0
+    pending = deque()
+
+    def collect(part, future):
+        nonlocal written, processed_labels
+        rows, labels = future.result()
+        with pq.ParquetFile(part) as source:
+            if (source.metadata.num_rows != rows
+                    or not source.schema_arrow.equals(schema, check_metadata=True)):
+                raise ValueError(f"Unexpected diversity output schema or row count in {part.name}")
+            for batch in source.iter_batches(batch_size=65_536, use_threads=False):
+                duckdb_batches.check_disk_space(*disk_paths)
+                writer.write_batch(batch)
+        part.unlink()
+        written += rows
+        processed_labels += labels
+
+    # Workers open their own DuckDB and Arrow state. Wait for them to close
+    # their files before the pass directory is removed, even after an error.
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        for bucket in buckets:
+            if len(pending) == workers:
+                collect(*pending.popleft())
+            part = scratch / f"{bucket.name}.parquet"
+            future = pool.submit(write_partition_file, bucket, part, schema, disk_paths,
+                                 memory_limit, threads)
+            pending.append((part, future))
+        while pending:
+            collect(*pending.popleft())
+    return written, processed_labels
+
+
 def compute_diversity(gender, ethnicity, output, *, partitions=128, partitions_per_pass=32,
-                      memory_limit="4GB", threads=4, scratch_dir=None):
+                      memory_limit="4GB", threads=4, scratch_dir=None, workers=1):
     """Process groups of DOI buckets and publish a validated Parquet file."""
-    if min(partitions, partitions_per_pass, threads) < 1:
-        raise ValueError("Partition counts and threads must be positive")
+    if min(partitions, partitions_per_pass, threads, workers) < 1:
+        raise ValueError("Partition counts, threads, and workers must be positive")
     if output.exists():
         raise FileExistsError(f"Output already exists at {output}")
     gender_rows = input_rows(gender, [*KEY_FIELDS, ("gender_estimate", pa.string())])
@@ -166,23 +226,39 @@ def compute_diversity(gender, ethnicity, output, *, partitions=128, partitions_p
             for first in range(0, partitions, partitions_per_pass):
                 end = min(first + partitions_per_pass, partitions)
                 print(f"Staging DOI partitions {first + 1}–{end} of {partitions}.", flush=True)
-                with TemporaryDirectory(dir=scratch_parent) as directory, duckdb.connect() as db:
+                with TemporaryDirectory(dir=scratch_parent) as directory:
                     scratch = Path(directory)
-                    duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
-                    doi.register_doi_macros(db, partitions)
-                    duckdb_batches.check_disk_space(*disk_paths)
                     staging = scratch / "labels"
-                    staged_labels = stage_labels(db, gender, ethnicity, staging)
-                    processed_labels = 0
-                    for bucket in sorted(staging.glob("bucket=*")):
-                        files = sorted(bucket.glob("*.parquet"))
-                        rows, labels = write_bucket(db, list(map(str, files)), writer, disk_paths)
-                        written += rows
-                        processed_labels += labels
-                        for file in files:
-                            file.unlink()
+                    with duckdb.connect() as db:
+                        duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
+                        doi.register_doi_macros(db, partitions)
+                        duckdb_batches.check_disk_space(*disk_paths)
+                        staged_labels = stage_labels(db, gender, ethnicity, staging)
+                        buckets = sorted(staging.glob("bucket=*"))
+                        active_workers = min(workers, len(buckets))
+                        pass_rows = processed_labels = 0
+                        if active_workers <= 1:
+                            for bucket in buckets:
+                                rows, labels = write_staged_bucket(db, bucket, writer, disk_paths)
+                                pass_rows += rows
+                                processed_labels += labels
+                        else:
+                            [(memory_bytes,)] = db.execute(
+                                "SELECT try(parse_formatted_bytes(?))", [memory_limit]
+                            ).fetchall()
+                    if active_workers > 1:
+                        # Release the staging connection before sharing its
+                        # DuckDB memory and thread budgets among the workers.
+                        worker_memory = memory_limit if memory_bytes is None else f"{memory_bytes // active_workers}B"
+                        worker_threads = max(1, threads // active_workers)
+                        print(f"Computing {len(buckets):,} partitions with {active_workers} workers.", flush=True)
+                        pass_rows, processed_labels = write_parallel_pass(
+                            buckets, scratch, writer, schema, disk_paths,
+                            workers=active_workers, memory_limit=worker_memory, threads=worker_threads
+                        )
                     if staged_labels != processed_labels:
                         raise ValueError("Staged label counts did not reconcile")
+                    written += pass_rows
                 print(f"Wrote {written:,} DOIs so far.", flush=True)
         with pq.ParquetFile(partial) as result:
             if (result.metadata.num_rows != written
@@ -200,8 +276,12 @@ def main():
     parser.add_argument("--partitions", type=int, default=128)
     parser.add_argument("--partitions-per-pass", type=int, default=32,
                         help="Lower this to stage less data per scan")
-    parser.add_argument("--memory-limit", default="4GB")
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="DOI partitions processed concurrently (default 1)")
+    parser.add_argument("--memory-limit", default="4GB",
+                        help="DuckDB buffer limit for staging, divided among active workers")
+    parser.add_argument("--threads", type=int, default=4,
+                        help="DuckDB threads for staging, divided among active workers with at least one each")
     parser.add_argument("--scratch-dir", type=Path)
     compute_diversity(**vars(parser.parse_args()))
 

@@ -10,7 +10,7 @@ The default location for these files is `outputs/`. The row counts come from the
 | [dois_needing_author_data.parquet](#dois_needing_author_dataparquet) | One distinct DOI selected for author enrichment | 75,441,021 |
 | [openalex_authors.parquet](#openalex_authorsparquet) | One position on a matched OpenAlex byline | 152,310,179 |
 | [orcids.parquet](#orcidsparquet) | One distinct name and source observation for an ORCID | 24,947,356 |
-| [authors.parquet](#authorsparquet) | One author position on the selected byline for a study DOI | 560,533,404 |
+| [authors.parquet](#authorsparquet) | One retained author position on the selected byline for a study DOI | 560,533,404 before ORCID deduplication |
 | [author_gender.parquet](#author_genderparquet) | One eligible author position with a name-based gender estimate or abstention | 470,803,540 |
 | [author_ethnicity.parquet](#author_ethnicityparquet) | One eligible author position with a name-based ethnicity estimate or abstention | 470,803,540 |
 | [diversity.parquet](#diversityparquet) | One DOI with its gender and ethnicity diversity indices | — |
@@ -119,6 +119,7 @@ Unsuccessful attempts leave both parsed components null. `missing` means the inp
 1. The merge considers nonblank normalized citation DOIs. For duplicate DOIs it takes the longest citation byline, breaking length ties by sorting the original JSON text in ascending order.
 2. A populated citation array determines the number and order of positions. Even an entry with no usable name keeps its place. Extra OpenAlex authors do not extend that byline.
 3. An empty, missing, or unreadable citation byline uses the available OpenAlex byline. **A DOI with no positions in either source has no rows in this file.** A missing paper and a paper with one unnamed author therefore contribute different row counts.
+4. After screening names, the merge keeps one position for each ORCID that repeats on the same DOI. It prefers complete names, then names with more populated components. Equally complete entries are ordered by a seeded hash. Positions without an ORCID are retained. Surviving positions keep their original numbers, so a byline may have gaps.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -227,6 +228,8 @@ When both ID fields are null, there was no usable ID. Repeated Works rows with t
 
 An eligible author with a null label still has an output row. A score of 0.50 indicates weak evidence for either label, while a null score indicates that the library supplied no estimate. When there is no reference match, both reference counts are zero. The counts describe the evidence available for the name rather than confidence about an individual author.
 
+Gender classification uses one worker by default. With `--workers 2` or a larger count, workers score separate ranges of input row groups with their own name caches. The script combines a bounded number of temporary parts in input order into one output file.
+
 ## author_ethnicity.parquet
 
 [classify_author_ethnicity.py](src/classify_author_ethnicity.py) passes the `given` and `family` fields to Ethnicolr's [Wikipedia/Wikidata full-name model](https://appeler.github.io/ethnicolr/model_cards.html). One row is exported for each position with `name_complete = true` and `classification_blocked = false`, including positions the model declines to score. Older author files without the new flag use `conflict = false`. The model's categories and probabilities describe name patterns in its reference data. The script applies no additional probability cutoff.
@@ -282,9 +285,15 @@ For each dimension, let `n` be the number of classified positions and `n_k` the 
 
 A paper can appear with both indices null if its classifications fall short of two authors on each dimension. To include papers with no valid author classifications, start from the study DOI list, normalize and deduplicate its DOIs, and left join this file by DOI.
 
+Use `--workers 2` or a larger count to compute separate DOI partitions in parallel after staging each pass. The main process combines their temporary files into one export. The default is one worker. The DuckDB memory budget and threads are divided among active workers, with at least one thread each.
+
 ## study_data.parquet
 
-[merge_study_data.py](src/merge_study_data.py) left joins [diversity.parquet](#diversityparquet), [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet), and fallback author counts from [authors.parquet](#authorsparquet) to `inputs/citations.parquet` on normalized DOI. It keeps every citation row and preserves its original DOI. Repeated citation DOIs remain repeated. Identical field assignments for the same normalized DOI collapse to one lookup row. Multiple diversity rows or conflicting field codes for one DOI cause the merge to stop.
+[merge_study_data.py](src/merge_study_data.py) left joins [diversity.parquet](#diversityparquet), [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet), and fallback author counts from [authors.parquet](#authorsparquet) to `inputs/citations.parquet` on normalized DOI. By default it keeps every citation row and preserves its original DOI. Repeated citation DOIs remain repeated. Identical field assignments for the same normalized DOI collapse to one lookup row. Multiple diversity rows or conflicting field codes for one DOI cause the merge to stop.
+
+Use `--drop-no-authors` to keep only citation rows with a positive `author_count` after checking the citation byline and the fallback in `authors.parquet`. The filter removes rows with a count of zero or null and reports how many were dropped. A retained row with `author_count_source = 'authors'` still shows the original citation byline in `authors`, which can be empty. Look up the recovered names in `authors.parquet` by normalized DOI. The filter counts positions, including positions whose names are missing.
+
+Use `--workers 2` or a larger count to join separate DOI partitions in parallel after staging each pass. The main process combines a bounded number of temporary parts into one export. The default is one worker. The DuckDB memory budget and threads are divided among active workers, with at least one thread each.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -314,10 +323,10 @@ Parquet stores file-level information in its footer. These values describe the w
 | All three direct OpenAlex exports | `openalex_snapshot_date` gives the release date. `openalex_manifest` gives the URL of the file listing the Works snapshot parts. |
 | OpenAlex authors | `retrieved_at_utc` records when extraction began, `doi_input` identifies the requested DOI file, and `work_files_scanned_per_pass` counts snapshot files per pass. |
 | ORCID lookup | `citations_input` and `openalex_input` give input paths. `citation_rows` and `openalex_author_rows` give input sizes. `row_grain`, `name_conflict_rule`, and `name_split_rule` describe the unit of observation and name processing. `openalex_snapshot_date` is copied when available. |
-| Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, `conflict`, `classification_blocked`, and `name_quality_issue` describe position selection, name screening, and which conflicts prevent classification. |
+| Merged authors | `citations_input`, `openalex_input`, and `orcids_input` give paths. `citations_rows`, `openalex_rows`, and `orcids_rows` give input sizes. Available release dates are copied as `openalex_snapshot_date` and `orcids_snapshot_date`. `row_grain`, `positions`, `completeness`, `initials_pattern`, `derivation`, `conflict`, `classification_blocked`, and `name_quality_issue` describe position selection, name screening, and which conflicts prevent classification. `orcid_deduplication_rule`, `orcid_deduplication_seed`, and `orcid_deduplication_duckdb_version` record how repeated ORCIDs were resolved. |
 | Field map | `doi_input` and `field_dictionary` identify inputs. `openalex_field_path` gives the source field. `row_grain` and `field_resolution` describe row retention and how competing codes are handled. |
 | Work ID map | `duckdb_version` records the DuckDB version used to build the map. |
 | Author gender | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the source, selection, and name field. `model` and `nomquamgender_version` identify the estimator and installed package version. `max_uncertainty` gives the cutoff on the smaller of the two category probabilities, and `classification_rule` records how the score maps to a label. |
 | Author ethnicity | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the input and selection. `model` and `ethnicolr_version` record the estimator and package version. When inference runs, the footer also records available `model_id`, `model_revision`, `reference_population`, and `calibration_status` values from Ethnicolr. `category_labels` lists the model labels and `probability_columns` maps any optional probability columns to them. `name_cache_size` records the maximum number of name pairs retained across batches. |
 | Diversity | `gender_input`, `ethnicity_input`, `gender_input_rows`, and `ethnicity_input_rows` identify the input files and their row counts. `row_grain`, `gender_eligibility`, `ethnicity_eligibility`, `adjustment`, and `minimum_classified_authors` record the row selection and index definition. |
-| Study data | `citations_input`, `authors_input`, `diversity_input`, `fields_input`, and their corresponding `*_rows` values record the input files and row counts. `field_dictionary` identifies the lookup CSV. `row_grain`, `doi_match`, `citation_count_rule`, and `author_count_rule` record the merge policies. `openalex_snapshot_date` is copied from the field map when available. |
+| Study data | `citations_input`, `authors_input`, `diversity_input`, `fields_input`, and their corresponding `*_rows` values record the input files and row counts. `field_dictionary` identifies the lookup CSV. `row_grain`, `doi_match`, `citation_count_rule`, and `author_count_rule` record the merge policies. `author_filter` records whether the export keeps all citation rows or requires a positive author count. `openalex_snapshot_date` is copied from the field map when available. |
