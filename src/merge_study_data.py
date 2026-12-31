@@ -1,7 +1,8 @@
 """Join citation, diversity, and OpenAlex field data into study_data.parquet.
 
-By default, keep one row for every input citation row. Preserve the original DOI and
-use its normalized form for matching. Missing enrichment stays null.
+Keep one row per citation input row after excluding the DOIs saved by the
+author merge. Preserve the original DOI and use its normalized form for
+matching. Missing enrichment stays null.
 Set all four citation counts to zero when none are recorded for the DOI.
 Count every position in a nonempty citation byline, including positions
 without names. Fall back to the positions in authors.parquet for an empty
@@ -78,16 +79,45 @@ def inspect_input(path, required):
         return schema, source.metadata.num_rows
 
 
-def stage_source(db, source, destination, columns, *, keep_unkeyed=False, condition="true"):
+def inspect_author_exclusions(authors, author_schema):
+    """Find and validate the author export's companion list when the run uses one."""
+    metadata = pq.read_metadata(authors).metadata or {}
+    run = metadata.get(b"author_exclusion_run")
+    if run is None:
+        if b"repeated_name_doi_filter" in (author_schema.metadata or {}):
+            raise ValueError(f"{authors} used the repeated-name filter without saving the excluded DOIs. "
+                             "Regenerate it with merge_authors.py.")
+        return None, 0
+
+    path = doi.author_exclusion_path(authors)
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing excluded DOI list for {authors}: {path}")
+    schema, rows = inspect_input(path, {"doi": (pa.string(),)})
+    companion_run = (pq.read_metadata(path).metadata or {}).get(b"author_exclusion_run")
+    if (schema.names != ["doi"] or companion_run != run
+            or metadata.get(b"author_exclusion_rows") != str(rows).encode()):
+        raise ValueError(f"Excluded DOI list does not match {authors}: {path}")
+    return path, rows
+
+
+def stage_source(db, source, destination, columns, *, keep_unkeyed=False,
+                 condition="true", exclude_author_dois=False):
     """Partition a projected set of columns using the shared DOI normalization."""
     # Stage unmatched blank citation keys in one bucket so those rows survive
     # the left joins. Skip blank keys in lookup sources.
     print(f"Reading {source}.", flush=True)
+    # A direct anti join builds a lookup from the small exclusion list. A
+    # correlated NOT EXISTS on the normalized DOI can materialize citation
+    # rows and group their DOI keys before testing for a match.
+    exclusion_join = ""
+    if exclude_author_dois:
+        exclusion_join = "ANTI JOIN author_exclusions e ON e.doi = normalize_doi(source_row.doi)"
     [(written,)] = db.execute(f"""
         COPY (
-            SELECT {columns}, normalize_doi(doi) AS doi_key,
+            SELECT {columns}, normalize_doi(source_row.doi) AS doi_key,
                    doi_bucket(coalesce(doi_key, '')) AS bucket
-            FROM read_parquet($source, hive_partitioning = false)
+            FROM read_parquet($source, hive_partitioning = false) AS source_row
+            {exclusion_join}
             WHERE in_pass(bucket) AND (doi_key IS NOT NULL OR $keep_unkeyed)
                 AND ({condition})
         ) TO $destination (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket))
@@ -298,7 +328,8 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
         "supporting": (pa.int64(),), "contradicting": (pa.int64(),),
         "mentioning": (pa.int64(),), "total": (pa.int64(),),
     })
-    _, author_rows = inspect_input(authors, {"doi": text_types, "author_position": (pa.int64(),)})
+    author_schema, author_rows = inspect_input(authors, {"doi": text_types, "author_position": (pa.int64(),)})
+    exclusions, exclusion_rows = inspect_author_exclusions(authors, author_schema)
     diversity_schema, diversity_rows = inspect_input(diversity, {
         "doi": text_types, "gender_blau": (pa.float64(),), "ethnicity_blau": (pa.float64(),),
     })
@@ -328,8 +359,10 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
             "Nonempty citation byline length, else count positions in authors input. "
             "Without a match, use zero for an empty array and null for missing or unreadable bylines."
         ),
-        "author_filter": "author_count > 0" if drop_no_authors else "All citation rows",
+        "author_filter": "author_count > 0" if drop_no_authors else "No author-count filter",
     })
+    if exclusions is not None:
+        metadata.update({"author_exclusions_input": str(exclusions), "author_exclusions_rows": str(exclusion_rows)})
     if snapshot := (fields_schema.metadata or {}).get(b"openalex_snapshot_date"):
         metadata["openalex_snapshot_date"] = snapshot
     schema = pa.schema([*citation_schema, *ADDED_FIELDS], metadata=metadata)
@@ -341,6 +374,7 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
     duckdb_batches.check_disk_space(*disk_paths)
     joined = 0
     written = 0
+    excluded = 0
     with TemporaryDirectory(dir=output.parent) as publishing:
         partial = Path(publishing) / output.name
         with pq.ParquetWriter(partial, schema, compression="zstd") as writer:
@@ -357,6 +391,16 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
                     with duckdb.connect() as db:
                         duckdb_batches.configure_pass(db, scratch, first, end, memory_limit, threads)
                         doi.register_doi_macros(db, partitions)
+                        if exclusion_rows:
+                            db.read_parquet(str(exclusions), hive_partitioning=False).create_view("author_exclusions")
+                            if first == 0:
+                                # Reconcile the source grain separately. An
+                                # excluded DOI may have multiple citation rows.
+                                [(excluded,)] = db.execute("""
+                                    SELECT count(*)
+                                    FROM read_parquet(?, hive_partitioning = false) c
+                                    SEMI JOIN author_exclusions e ON normalize_doi(c.doi) = e.doi
+                                """, [str(citations)]).fetchall()
                         # Non-array JSON has no byline length. An empty array
                         # has length zero and remains distinguishable from it.
                         db.execute("""
@@ -367,8 +411,8 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
                         """)
                         duckdb_batches.check_disk_space(*disk_paths)
                         staged = stage_source(db, citations, citation_stage,
-                                              "*, byline_length(authors) AS citation_author_count",
-                                              keep_unkeyed=True)
+                                              "source_row.*, byline_length(authors) AS citation_author_count",
+                                              keep_unkeyed=True, exclude_author_dois=bool(exclusion_rows))
                         if not staged:
                             continue
                         duckdb_batches.check_disk_space(*disk_paths)
@@ -408,12 +452,15 @@ def merge_study_data(citations, diversity, fields, field_dictionary, output, *,
                         raise ValueError("DOI joins changed the number of citation rows in the pass")
                     joined += pass_joined
                     written += pass_written
-                print(f"Processed {joined:,} of {citation_rows:,} citation rows and wrote {written:,}.", flush=True)
+                print(f"Processed {joined:,} of {citation_rows - excluded:,} eligible citation rows "
+                      f"and wrote {written:,}.", flush=True)
         with pq.ParquetFile(partial) as result:
-            if (joined != citation_rows or result.metadata.num_rows != written
+            if (joined + excluded != citation_rows or result.metadata.num_rows != written
                     or not result.schema_arrow.equals(schema, check_metadata=True)):
                 raise ValueError("Merged Parquet rows or schema do not match expectations")
         output.hardlink_to(partial)
+    if exclusions is not None:
+        print(f"Dropped {excluded:,} citation rows listed in {exclusions}.", flush=True)
     if drop_no_authors:
         print(f"Dropped {joined - written:,} citation rows with no author positions.", flush=True)
     print(f"Wrote {written:,} citation rows to {output}.", flush=True)
@@ -423,7 +470,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--citations", type=Path, default=Path("inputs/citations.parquet"))
     parser.add_argument("--authors", type=Path, default=Path("outputs/authors.parquet"),
-                        help="Merged author positions for DOIs without a usable citation byline")
+                        help="Merged author positions for fallback counts and the companion DOI exclusion list")
     parser.add_argument("--drop-no-authors", action="store_true",
                         help="Discard rows with a zero or missing author count after checking both byline sources")
     parser.add_argument("--diversity", type=Path, default=Path("outputs/diversity.parquet"))

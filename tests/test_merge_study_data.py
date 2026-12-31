@@ -8,6 +8,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from src.lib.doi import author_exclusion_path
 from src.merge_study_data import merge_study_data
 
 
@@ -83,6 +84,28 @@ class MergeStudyDataTest(unittest.TestCase):
                 citation_path, authors_path, diversity_path, fields_path, dictionary_path,
                 output, parallel, filtered_output, scratch,
             })
+
+            screened_authors = root / "screened_authors.parquet"
+            screened = root / "screened_study.parquet"
+            exclusions = author_exclusion_path(screened_authors)
+            author_metadata = {"author_exclusion_run": "fixture", "author_exclusion_rows": "1"}
+            pq.write_table(authors.slice(3).replace_schema_metadata(author_metadata), screened_authors)
+            pq.write_table(pa.table({"doi": [matched]}).replace_schema_metadata({
+                "author_exclusion_run": "fixture",
+            }), exclusions)
+            merge_study_data(citation_path, diversity_path, fields_path, dictionary_path, screened,
+                             authors=screened_authors, partitions=3, partitions_per_pass=3,
+                             threads=2, workers=2, scratch_dir=scratch)
+            # Both citation spellings are excluded, including the row with
+            # a populated citation byline. The unmatched rows remain.
+            screened_result = pq.read_table(screened).sort_by("year")
+            self.assertTrue(screened_result.equals(result.slice(2)))
+            self.assertEqual(screened_result.schema.metadata[b"author_exclusions_rows"], b"1")
+            exclusions.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "Missing excluded DOI list"):
+                merge_study_data(citation_path, diversity_path, fields_path, dictionary_path,
+                                 root / "missing_companion.parquet", authors=screened_authors)
+            self.assertEqual(list(scratch.iterdir()), [])
 
         original_columns = ["doi", "authors", "year"]
         self.assertEqual(result.select(original_columns).to_pylist(), citations.select(original_columns).to_pylist())

@@ -11,6 +11,7 @@ The default location for these files is `outputs/`. The row counts come from the
 | [openalex_authors.parquet](#openalex_authorsparquet) | One position on a matched OpenAlex byline | 152,310,179 |
 | [orcids.parquet](#orcidsparquet) | One distinct name and source observation for an ORCID | 24,947,356 |
 | [authors.parquet](#authorsparquet) | One retained author position on the selected byline for a study DOI | 560,533,404 before ORCID deduplication |
+| [authors_excluded_dois.parquet](#authors_excluded_doisparquet) | One DOI excluded by the author merge's repeated-name rule | — |
 | [author_gender.parquet](#author_genderparquet) | One eligible author position with a name-based gender estimate or abstention | 470,803,540 |
 | [author_ethnicity.parquet](#author_ethnicityparquet) | One eligible author position with a name-based ethnicity estimate or abstention | 470,803,540 |
 | [diversity.parquet](#diversityparquet) | One DOI with its gender and ethnicity diversity indices | — |
@@ -119,7 +120,8 @@ Unsuccessful attempts leave both parsed components null. `missing` means the inp
 1. The merge considers nonblank normalized citation DOIs. For duplicate DOIs it takes the longest citation byline, breaking length ties by sorting the original JSON text in ascending order.
 2. A populated citation array determines the number and order of positions. Even an entry with no usable name keeps its place. Extra OpenAlex authors do not extend that byline.
 3. An empty, missing, or unreadable citation byline uses the available OpenAlex byline. **A DOI with no positions in either source has no rows in this file.** A missing paper and a paper with one unnamed author therefore contribute different row counts.
-4. After screening names, the merge keeps one position for each ORCID that repeats on the same DOI. It prefers complete names, then names with more populated components. Equally complete entries are ordered by a seeded hash. Positions without an ORCID are retained. Surviving positions keep their original numbers, so a byline may have gaps.
+4. After screening the names, the merge excludes a whole DOI if three consecutive original positions have identical given and family values, at least one name component is populated, and all three lack an accepted ORCID. It applies this rule to the selected citation or OpenAlex byline before removing individual duplicate positions.
+5. For positions sharing an ORCID on the same DOI, the merge checks that every pair has compatible names with at least one comparable component before using ORCID lookup. If any pair disagrees or lacks enough evidence, the merge keeps all positions, retains the observed ID for review, and skips name enrichment through it on those positions. Otherwise the merge keeps one position, preferring complete screened names and then names with more populated components. A seeded hash breaks ties. Surviving positions keep their original numbers, so a byline may have gaps.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -136,6 +138,7 @@ Unsuccessful attempts leave both parsed components null. `missing` means the inp
 | `conflict` | Boolean | True when resolution encountered competing name or identifier evidence or an ambiguous position match. It stays true when source priority resolved the disagreement. False means the merge detected no such conflict, including cases with little evidence. |
 | `classification_blocked` | Boolean | True when `conflict` is true and the name is incomplete or at least one name component came from outside the citation byline. A complete name with both `given_source` and `family_source` equal to `citations` can be classified even when `conflict` is true. Classifiers also require `name_complete = true`. |
 | `name_quality_issue` | Text | `invalid_given`, `invalid_family`, or `invalid_given_and_family` when a malformed component was cleared. `non_person_byline` when both name fields were cleared because the selected byline matched an editorial or organization rule. Null when the screen removed no name data. |
+| `shared_orcid_conflict` | Boolean | True when a repeated ORCID on the DOI has conflicting names or too little independent name evidence to establish a match. All positions in the group are retained and also have `conflict = true`. The retained ORCID is disputed and supplied no lookup-based name information for those positions. |
 
 ### How to read `match_rule`
 
@@ -287,9 +290,17 @@ A paper can appear with both indices null if its classifications fall short of t
 
 Use `--workers 2` or a larger count to compute separate DOI partitions in parallel after staging each pass. The main process combines their temporary files into one export. The default is one worker. The DuckDB memory budget and threads are divided among active workers, with at least one thread each.
 
+## authors_excluded_dois.parquet
+
+[merge_authors.py](src/merge_authors.py) writes this companion file next to the author export, even when the list is empty. For a custom author filename such as `authors_screened.parquet`, the companion is `authors_screened_excluded_dois.parquet`. Keep the files together so the study merge can apply the same exclusions. Both Parquet footers carry the same `author_exclusion_run` identifier, and the author footer records the list size in `author_exclusion_rows`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `doi` | Text | One normalized DOI excluded from [authors.parquet](#authorsparquet) by the rule for consecutive repeated names. |
+
 ## study_data.parquet
 
-[merge_study_data.py](src/merge_study_data.py) left joins [diversity.parquet](#diversityparquet), [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet), and fallback author counts from [authors.parquet](#authorsparquet) to `inputs/citations.parquet` on normalized DOI. By default it keeps every citation row and preserves its original DOI. Repeated citation DOIs remain repeated. Identical field assignments for the same normalized DOI collapse to one lookup row. Multiple diversity rows or conflicting field codes for one DOI cause the merge to stop.
+[merge_study_data.py](src/merge_study_data.py) removes citation rows whose normalized DOI appears in the author export's [companion list](#authors_excluded_doisparquet). It then left joins [diversity.parquet](#diversityparquet), [doi_openalex_fields.parquet](#doi_openalex_fieldsparquet), and fallback author counts from [authors.parquet](#authorsparquet) to the remaining citation rows by normalized DOI. It preserves the original DOI and any repeated citation rows for included papers. Identical field assignments for the same normalized DOI collapse to one lookup row. Multiple diversity rows or conflicting field codes for one DOI cause the merge to stop.
 
 Use `--drop-no-authors` to keep only citation rows with a positive `author_count` after checking the citation byline and the fallback in `authors.parquet`. The filter removes rows with a count of zero or null and reports how many were dropped. A retained row with `author_count_source = 'authors'` still shows the original citation byline in `authors`, which can be empty. Look up the recovered names in `authors.parquet` by normalized DOI. The filter counts positions, including positions whose names are missing.
 
@@ -329,4 +340,4 @@ Parquet stores file-level information in its footer. These values describe the w
 | Author gender | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the source, selection, and name field. `model` and `nomquamgender_version` identify the estimator and installed package version. `max_uncertainty` gives the cutoff on the smaller of the two category probabilities, and `classification_rule` records how the score maps to a label. |
 | Author ethnicity | `authors_input`, `authors_rows`, `eligibility`, and `model_input` describe the input and selection. `model` and `ethnicolr_version` record the estimator and package version. When inference runs, the footer also records available `model_id`, `model_revision`, `reference_population`, and `calibration_status` values from Ethnicolr. `category_labels` lists the model labels and `probability_columns` maps any optional probability columns to them. `name_cache_size` records the maximum number of name pairs retained across batches. |
 | Diversity | `gender_input`, `ethnicity_input`, `gender_input_rows`, and `ethnicity_input_rows` identify the input files and their row counts. `row_grain`, `gender_eligibility`, `ethnicity_eligibility`, `adjustment`, and `minimum_classified_authors` record the row selection and index definition. |
-| Study data | `citations_input`, `authors_input`, `diversity_input`, `fields_input`, and their corresponding `*_rows` values record the input files and row counts. `field_dictionary` identifies the lookup CSV. `row_grain`, `doi_match`, `citation_count_rule`, and `author_count_rule` record the merge policies. `author_filter` records whether the export keeps all citation rows or requires a positive author count. `openalex_snapshot_date` is copied from the field map when available. |
+| Study data | `citations_input`, `authors_input`, `diversity_input`, `fields_input`, and their corresponding `*_rows` values record the input files and row counts. `author_exclusions_input` and `author_exclusions_rows` record the path and size of the companion list when used. `field_dictionary` identifies the lookup CSV. `row_grain`, `doi_match`, `citation_count_rule`, and `author_count_rule` record the merge policies. `author_filter` records whether the export requires a positive author count. `openalex_snapshot_date` is copied from the field map when available. |

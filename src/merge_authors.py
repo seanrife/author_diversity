@@ -14,8 +14,11 @@ Retain conflicts for review. A conflict blocks classification unless both
 components of a complete name came directly from the citation byline.
 Screen the selected names before measuring completeness. Clear malformed
 components and non-person names while retaining their byline positions.
-Keep one position per DOI and ORCID after screening. Prefer fuller names
-and break ties using a seeded random rank. Keep the survivor's position.
+Exclude a DOI with three adjacent identical screened names without ORCIDs.
+Collapse repeated ORCIDs within a DOI only when all positions have
+compatible, independently supported names. Preserve disputed positions
+and suppress name enrichment through their shared ID. After screening,
+prefer fuller names and break ties using a seeded random rank.
 """
 
 import argparse
@@ -23,11 +26,13 @@ from collections import Counter, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import combinations
 from multiprocessing import get_context
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from unicodedata import normalize
+from uuid import uuid4
 
 import duckdb
 import pyarrow as pa
@@ -40,6 +45,7 @@ else:
 
 
 DEFAULT_ORCID_SEED = 29867
+EXCLUDED_DOI_SCHEMA = pa.schema([("doi", pa.string())])
 
 OUTPUT_SCHEMA = pa.schema([
     ("doi", pa.string()),
@@ -55,6 +61,7 @@ OUTPUT_SCHEMA = pa.schema([
     ("conflict", pa.bool_()),
     ("classification_blocked", pa.bool_()),
     ("name_quality_issue", pa.string()),
+    ("shared_orcid_conflict", pa.bool_()),
 ])
 
 
@@ -216,7 +223,7 @@ def align(citations, byline):
     return matches
 
 
-def resolve_position(citation, row, lookup):
+def resolve_position(citation, row, lookup, *, allow_orcid_hint=True):
     """Return name fields, sources and an audit flag for one author.
 
     Direct publication evidence takes precedence. A raw OpenAlex byline can
@@ -245,7 +252,7 @@ def resolve_position(citation, row, lookup):
         # A structured surname linked to the publication ID can establish
         # the boundary of an otherwise ambiguous multi-word byline.
         hint_id = identifier or raw_id or profile_id
-        if not anchor.family and hint_id and (not raw or not profile):
+        if allow_orcid_hint and not anchor.family and hint_id and (not raw or not profile):
             families = {c.family for c in lookup.get(hint_id, ()) if c.family}
             if len(families) == 1:
                 hinted_raw, hinted_profile = publication_names(row, families.pop())
@@ -345,16 +352,62 @@ def merge_byline(citations, byline, lookup):
     """Produce one record per selected position, retaining incomplete entries."""
     for row in byline:
         row["raw"], row["profile"] = publication_names(row)
-    if not citations:
-        for row in byline:
-            yield row["pos"], "openalex_byline", resolve_position({}, row, lookup)
+    positions = []
+    if citations:
+        matches = align(citations, byline) if byline else {}
+        for i, citation in enumerate(citations):
+            index, rule = matches.get(i, (None, "citation_only"))
+            row = byline[index] if index is not None else None
+            positions.append((i + 1, rule, citation, row))
+    else:
+        positions = [(row["pos"], "openalex_byline", {}, row) for row in byline]
+
+    # Count possible IDs once per selected position. A citation ID takes
+    # precedence over either OpenAlex ID on the same position.
+    identifier_counts = Counter()
+    possible_ids = []
+    for _, _, citation, row in positions:
+        if identifier := citation.get("id"):
+            identifiers = {identifier}
+        else:
+            identifiers = {row["raw_id"], row["profile_id"]} - {None} if row else set()
+        possible_ids.append(identifiers)
+        identifier_counts.update(identifiers)
+    repeated = {identifier for identifier, count in identifier_counts.items() if count > 1}
+    if not repeated:
+        for pos, rule, citation, row in positions:
+            yield pos, rule, resolve_position(citation, row, lookup), False
         return
 
-    matches = align(citations, byline) if byline else {}
-    for i, citation in enumerate(citations):
-        index, rule = matches.get(i, (None, "citation_only"))
-        row = byline[index] if index is not None else None
-        yield i + 1, rule, resolve_position(citation, row, lookup)
+    # Establish the selected IDs and names before any ORCID lookup. Using the
+    # lookup first could make two entries look like the same person.
+    independent = [resolve_position(citation, row, {}) for _, _, citation, row in positions]
+    observations = defaultdict(list)
+    for given, family, identifier, *_ in independent:
+        if identifier in repeated:
+            observations[identifier].append(Candidate(given, family, "byline"))
+    disputed = set()
+    for identifier, group in observations.items():
+        if len(group) < 2:
+            continue
+        # Pairwise checks prevent an initial or a missing field from linking
+        # incompatible names such as Jane Doe and John Doe via J. Doe.
+        distinct = set(group)
+        if any(not (key(name.given) or key(name.family)) for name in distinct) or any(
+            not ((key(left.given) and key(right.given)) or (key(left.family) and key(right.family)))
+            or not compatible(left, right)
+            for left, right in combinations(distinct, 2)
+        ):
+            disputed.add(identifier)
+
+    for (pos, rule, citation, row), baseline, identifiers in zip(positions, independent, possible_ids, strict=True):
+        if baseline[2] in disputed:
+            yield pos, rule, baseline, True
+        else:
+            # Keep the byline-derived ID assignment stable during enrichment
+            # for possible repeats. Lookup variants can still fill name gaps.
+            resolved = resolve_position(citation, row, lookup, allow_orcid_hint=identifiers.isdisjoint(repeated))
+            yield pos, rule, resolved, False
 
 
 def register_macros(db, partitions, seed=DEFAULT_ORCID_SEED):
@@ -405,7 +458,7 @@ def register_macros(db, partitions, seed=DEFAULT_ORCID_SEED):
                        nonperson_byline(concat_ws(' ', given, family)) AS nonperson
                 FROM query_table(source_table)
             )
-            SELECT doi, author_position, orcid, orcid_source, match_rule, conflict,
+            SELECT doi, author_position, orcid, orcid_source, match_rule, conflict, shared_orcid_conflict,
                    CASE WHEN NOT (nonperson OR invalid_given) THEN given END AS given,
                    CASE WHEN NOT (nonperson OR invalid_family) THEN family END AS family,
                    CASE WHEN NOT (nonperson OR invalid_given) THEN given_source END AS given_source,
@@ -576,13 +629,14 @@ def stage_merged(db, path, lookup, disk_paths):
     with pq.ParquetWriter(path, schema, compression="zstd") as writer:
         while batch := records.fetchmany(4096):
             for paper, cited, byline in batch:
-                for pos, rule, resolved in merge_byline(cited or [], byline or [], lookup):
+                for pos, rule, resolved, shared_orcid_conflict in merge_byline(cited or [], byline or [], lookup):
                     given, family, identifier, given_source, family_source, id_source, conflict = resolved
                     rows.append({
                         "doi": paper, "author_position": pos, "given": given,
                         "family": family, "orcid": identifier, "given_source": given_source,
                         "family_source": family_source, "orcid_source": id_source, "match_rule": rule,
-                        "conflict": conflict or rule == "ambiguous",
+                        "conflict": conflict or shared_orcid_conflict or rule == "ambiguous",
+                        "shared_orcid_conflict": shared_orcid_conflict,
                     })
                     if len(rows) >= 65_536:
                         duckdb_batches.check_disk_space(*disk_paths)
@@ -592,18 +646,40 @@ def stage_merged(db, path, lookup, disk_paths):
             writer.write_table(pa.Table.from_pylist(rows, schema=schema))
 
 
-def find_orcid_duplicates(db, merged):
-    """Stage keys to drop, keeping one position per repeated ORCID within a paper."""
+def find_repeated_name_bylines(db):
+    """Stage whole DOIs to exclude, using original positions before ORCID deduplication."""
+    db.execute("""
+        CREATE TEMP TABLE repeated_name_dois AS
+        WITH name_runs AS (
+            SELECT doi, author_position - lag(author_position, 2) OVER (
+                PARTITION BY doi, given, family ORDER BY author_position
+            ) AS position_span
+            FROM screen_author_names('selected_positions')
+            SEMI JOIN (SELECT doi_key AS doi FROM papers WHERE positions >= 3) USING (doi)
+            WHERE orcid IS NULL AND (given IS NOT NULL OR family IS NOT NULL)
+        )
+        SELECT DISTINCT doi FROM name_runs WHERE position_span = 2
+    """).fetchall()
+    # With unique positions, a span of two means three consecutive original
+    # positions shared the exact name and all three lacked an ORCID.
+    return db.execute("""
+        SELECT count(*), coalesce(sum(papers.positions), 0)
+        FROM papers JOIN repeated_name_dois ON papers.doi_key = repeated_name_dois.doi
+    """).fetchall()[0]
+
+
+def find_orcid_duplicates(db):
+    """Rank only repeated ORCIDs whose positions have independent name support."""
     # A position with an ORCID always passes through stage_merged. The fast
     # path for citation bylines without enrichment has no ORCID to compare.
     db.execute("""
         CREATE TEMP TABLE repeated_orcids AS
         SELECT doi, orcid, count(*) AS positions
-        FROM read_parquet(?)
-        WHERE orcid IS NOT NULL
+        FROM enriched_positions ANTI JOIN repeated_name_dois USING (doi)
+        WHERE orcid IS NOT NULL AND NOT shared_orcid_conflict
         GROUP BY doi, orcid
         HAVING count(*) > 1
-    """, [str(merged)]).fetchall()
+    """).fetchall()
     [(removed, affected_dois)] = db.execute("""
         SELECT coalesce(sum(positions - 1), 0), count(DISTINCT doi)
         FROM repeated_orcids
@@ -614,7 +690,8 @@ def find_orcid_duplicates(db, merged):
     db.execute("""
         CREATE TEMP TABLE orcid_positions_to_remove AS
         WITH candidates AS (
-            SELECT a.* FROM read_parquet(?) a SEMI JOIN repeated_orcids USING (doi, orcid)
+            SELECT a.* FROM enriched_positions a SEMI JOIN repeated_orcids USING (doi, orcid)
+            WHERE NOT a.shared_orcid_conflict
         )
         SELECT doi, author_position
         FROM screen_author_names('candidates')
@@ -625,12 +702,12 @@ def find_orcid_duplicates(db, merged):
                      hash(getvariable('orcid_deduplication_seed')::BIGINT, doi, orcid, author_position),
                      author_position
         ) > 1
-    """, [str(merged)]).fetchall()
+    """).fetchall()
     db.execute("DROP TABLE repeated_orcids")
     return removed, affected_dois
 
 
-def write_bucket(db, writer, orcids, scratch, disk_paths):
+def write_bucket(db, writer, orcids, scratch, disk_paths, exclusion_part):
     """Validate, deduplicate, and write the selected positions for this bucket."""
     counts = Counter()
     papers, inputs, expected, empty, replaced = db.execute("""
@@ -657,27 +734,38 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
     """, [str(path)]).fetchall()
     if invalid:
         raise ValueError(f"Author positions do not reconcile for {invalid[0][0]}")
-    removed, affected_dois = find_orcid_duplicates(db, path)
-    counts.update(duplicate_orcid_positions=removed, duplicate_orcid_dois=affected_dois)
-
     # Pass bylines without enrichment directly through DuckDB. Screen all
-    # selected names together so both paths apply the same name quality rules.
-    with db.sql("""
+    # selected names together for both the exclusion check and final export.
+    db.read_parquet(str(path)).create_view("enriched_positions")
+    db.execute("""
+        CREATE TEMP VIEW selected_positions AS
         WITH direct AS (
             SELECT doi_key, unnest(cited) AS author,
                    generate_subscripts(cited, 1) AS pos
             FROM papers WHERE NOT needs_merge
-        ), combined AS (
-            SELECT doi_key AS doi, pos AS author_position, author.given AS given,
-                   author.family AS family, author.id AS orcid,
-                   CASE WHEN author.given IS NOT NULL THEN 'citations' END AS given_source,
-                   CASE WHEN author.family IS NOT NULL THEN 'citations' END AS family_source,
-                   CASE WHEN author.id IS NOT NULL THEN 'citations' END AS orcid_source,
-                   'citation_only' AS match_rule, false AS conflict
-            FROM direct
-            UNION ALL BY NAME
-            SELECT * FROM read_parquet(?)
         )
+        SELECT doi_key AS doi, pos AS author_position, author.given AS given,
+               author.family AS family, author.id AS orcid,
+               CASE WHEN author.given IS NOT NULL THEN 'citations' END AS given_source,
+               CASE WHEN author.family IS NOT NULL THEN 'citations' END AS family_source,
+               CASE WHEN author.id IS NOT NULL THEN 'citations' END AS orcid_source,
+               'citation_only' AS match_rule, false AS conflict, false AS shared_orcid_conflict
+        FROM direct
+        UNION ALL BY NAME
+        SELECT * FROM enriched_positions
+    """).fetchall()
+    excluded_dois, excluded_positions = find_repeated_name_bylines(db)
+    counts.update(repeated_name_dois=excluded_dois, repeated_name_positions=excluded_positions)
+    if excluded_dois:
+        duckdb_batches.check_disk_space(*disk_paths)
+        db.execute("""
+            COPY (SELECT doi FROM repeated_name_dois ORDER BY doi)
+            TO ? (FORMAT PARQUET, COMPRESSION ZSTD)
+        """, [str(exclusion_part)]).fetchall()
+    removed, affected_dois = find_orcid_duplicates(db)
+    counts.update(duplicate_orcid_positions=removed, duplicate_orcid_dois=affected_dois)
+
+    with db.sql("""
         SELECT doi, author_position, given, family, orcid,
                complete_name(given, family) AS name_complete,
                given_source, family_source, orcid_source, match_rule, conflict,
@@ -688,10 +776,11 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
                    AND given_source IS NOT DISTINCT FROM 'citations'
                    AND family_source IS NOT DISTINCT FROM 'citations'
                ) AS classification_blocked,
-               name_quality_issue
-        FROM screen_author_names('combined')
+               name_quality_issue, shared_orcid_conflict
+        FROM screen_author_names('selected_positions')
+        ANTI JOIN repeated_name_dois USING (doi)
         ANTI JOIN orcid_positions_to_remove USING (doi, author_position)
-    """, params=[str(path)]).to_arrow_reader(65_536) as reader:
+    """).to_arrow_reader(65_536) as reader:
         for batch in reader:
             duckdb_batches.check_disk_space(*disk_paths)
             writer.write_batch(batch)
@@ -699,10 +788,14 @@ def write_bucket(db, writer, orcids, scratch, disk_paths):
             counts["complete"] += batch.column("name_complete").true_count
             counts["conflicts"] += batch.column("conflict").true_count
             counts["blocked_conflicts"] += batch.column("classification_blocked").true_count
+            counts["shared_orcid_conflicts"] += batch.column("shared_orcid_conflict").true_count
             counts["screened_names"] += batch.num_rows - batch.column("name_quality_issue").null_count
-    if counts["written"] + removed != expected:
-        raise ValueError("Output positions and ORCID removals do not reconcile with byline lengths")
+    if counts["written"] + excluded_positions + removed != expected:
+        raise ValueError("Output, excluded bylines, and ORCID removals do not reconcile with byline lengths")
+    db.execute("DROP VIEW selected_positions")
+    db.execute("DROP VIEW enriched_positions")
     path.unlink()
+    db.execute("DROP TABLE repeated_name_dois")
     db.execute("DROP TABLE orcid_positions_to_remove")
     db.execute("DROP TABLE papers")
     return counts
@@ -719,9 +812,18 @@ def output_schema(citations, openalex, orcids, seed=DEFAULT_ORCID_SEED):
         "conflict": "Contradictory name or ID evidence encountered during resolution",
         "classification_blocked": "Conflict unless both components of a complete name came from citations",
         "name_quality_issue": "Malformed selected name components or a non-person byline cleared after selection",
+        "repeated_name_doi_filter": (
+            "Exclude a DOI if three consecutive original positions share the same screened given and "
+            "family values, with at least one populated component and no accepted ORCID on any of the three."
+        ),
         "orcid_deduplication_rule": (
-            "One position per DOI and ORCID. Prefer complete names, then populated components, "
+            "Collapse only groups with mutually compatible names and shared name evidence. "
+            "Prefer complete names, then populated components, "
             "then seeded DuckDB hash. Preserve original positions."
+        ),
+        "shared_orcid_conflict": (
+            "Repeated ORCID with incompatible or insufficient independent name evidence. "
+            "Preserve all positions and skip lookup-based name enrichment through this ORCID."
         ),
         "orcid_deduplication_seed": str(seed),
         "orcid_deduplication_duckdb_version": duckdb.__version__,
@@ -765,7 +867,7 @@ def write_staged_partition(db, writer, index, staged, scratch, orcids, disk_path
     prepare_papers(db, list(map(str, citation_files)), list(map(str, openalex_files)))
     for path in citation_files + openalex_files:
         path.unlink()
-    return write_bucket(db, writer, orcids, scratch, disk_paths)
+    return write_bucket(db, writer, orcids, scratch, disk_paths, staged / f"excluded-{index}.parquet")
 
 
 def write_partition_file(index, staged, orcids, schema, partitions, disk_paths, memory_limit, threads, seed):
@@ -816,13 +918,15 @@ def write_parallel_pass(writer, schema, indices, staged, orcids, partitions,
 def merge_authors(citations, openalex, orcids, output, *, partitions=256,
                   partitions_per_pass=32, threads=4, memory_limit="4GB", scratch_dir=None,
                   workers=2, seed=DEFAULT_ORCID_SEED):
-    """Publish a single validated file and remove staging data on success or failure."""
+    """Publish merged positions and their companion DOI exclusions."""
     if min(partitions, partitions_per_pass, threads, workers) < 1:
         raise ValueError("Partition counts, threads, and workers must be positive")
     if not -(2**63) <= seed < 2**63:
         raise ValueError("Seed must fit in a signed 64-bit integer")
-    if output.exists():
-        raise FileExistsError(f"Output already exists at {output}. Choose a new --output path.")
+    exclusions = doi.author_exclusion_path(output)
+    for destination in (output, exclusions):
+        if destination.exists():
+            raise FileExistsError(f"Output already exists at {destination}. Choose a new --output path.")
     schema = output_schema(citations, openalex, orcids, seed)
     output.parent.mkdir(parents=True, exist_ok=True)
     scratch_parent = scratch_dir or output.parent
@@ -832,7 +936,13 @@ def merge_authors(citations, openalex, orcids, output, *, partitions=256,
     counts = Counter()
     with TemporaryDirectory(dir=output.parent) as staging:
         partial = Path(staging) / "authors.parquet"
-        with pq.ParquetWriter(partial, schema, compression="zstd") as writer:
+        partial_exclusions = Path(staging) / "excluded_dois.parquet"
+        # The shared run ID detects a companion file copied from another run.
+        run_metadata = {"author_exclusion_run": uuid4().hex}
+        with (
+            pq.ParquetWriter(partial, schema, compression="zstd") as writer,
+            pq.ParquetWriter(partial_exclusions, EXCLUDED_DOI_SCHEMA, compression="zstd") as exclusion_writer,
+        ):
             for first in range(0, partitions, partitions_per_pass):
                 end = min(first + partitions_per_pass, partitions)
                 print(f"Processing DOI partitions {first + 1}–{end} of {partitions}.", flush=True)
@@ -882,22 +992,48 @@ def merge_authors(citations, openalex, orcids, output, *, partitions=256,
                             writer, schema, indices, scratch, orcids, partitions,
                             disk_paths, worker_memory, worker_threads, active_workers, seed
                         ))
+                    for index in indices:
+                        part = scratch / f"excluded-{index}.parquet"
+                        if part.exists():
+                            with pq.ParquetFile(part) as source:
+                                for batch in source.iter_batches(batch_size=65_536):
+                                    duckdb_batches.check_disk_space(*disk_paths)
+                                    # DuckDB may mark the partition's DOI column as non-nullable.
+                                    exclusion_writer.write_batch(batch.cast(EXCLUDED_DOI_SCHEMA))
+                            part.unlink()
+            writer.add_key_value_metadata({
+                **run_metadata, "author_exclusion_rows": str(counts["repeated_name_dois"]),
+            })
+            exclusion_writer.add_key_value_metadata(run_metadata)
         if counts["inputs"] != expected_inputs:
             raise ValueError("Staged DOI counts differ from the citation rows with nonblank DOIs")
         with pq.ParquetFile(partial) as result:
             if (result.metadata.num_rows != counts["written"] or
                     not result.schema_arrow.equals(schema, check_metadata=True)):
                 raise ValueError("Unexpected author output count or schema")
-        output.hardlink_to(partial)
+        with pq.ParquetFile(partial_exclusions) as result:
+            if (result.metadata.num_rows != counts["repeated_name_dois"]
+                    or not result.schema_arrow.equals(EXCLUDED_DOI_SCHEMA)):
+                raise ValueError("Unexpected excluded DOI output count or schema")
+        exclusions.hardlink_to(partial_exclusions)
+        try:
+            output.hardlink_to(partial)
+        except BaseException:
+            exclusions.unlink()
+            raise
     print(f"Wrote {counts['written']:,} positions to {output}. "
           f"{counts['complete']:,} complete names, {counts['conflicts']:,} flagged conflicts. "
           f"{counts['conflicts'] - counts['blocked_conflicts']:,} conflicts had complete citation names. "
           f"Cleared malformed or non-person names at {counts['screened_names']:,} positions. "
+          f"Excluded {counts['repeated_name_dois']:,} DOIs with consecutive repeated names "
+          f"and no ORCIDs on those positions, dropping {counts['repeated_name_positions']:,} positions. "
           f"Removed {counts['duplicate_orcid_positions']:,} repeated ORCID positions "
           f"on {counts['duplicate_orcid_dois']:,} DOIs. "
+          f"Kept {counts['shared_orcid_conflicts']:,} positions with a disputed shared ORCID. "
           f"Of {counts['papers']:,} DOIs, {counts['replaced']:,} used OpenAlex bylines and "
           f"{counts['empty']:,} had no positions. Collapsed "
           f"{counts['inputs'] - counts['papers']:,} duplicate citation rows.", flush=True)
+    print(f"Wrote the excluded DOI list to {exclusions}.", flush=True)
 
 
 def main():

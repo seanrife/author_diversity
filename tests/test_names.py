@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.extract_orcids import OUTPUT_SCHEMA, extract_orcids
+from src.lib.doi import author_exclusion_path
 from src.lib.names import NameSplit, split_author_name
 from src.merge_authors import Candidate, merge_authors, merge_byline, resolve_position
 
@@ -213,10 +214,11 @@ class AuthorMergeTest(unittest.TestCase):
         citation = {"given": "Jane", "family": "Doe", "id": None}
         row = {"raw_name": "J. Doe", "profile_name": "John Doe",
                "raw_id": None, "profile_id": "0000-0002-1825-0097"}
-        [(position, rule, resolved)] = merge_byline([citation], [row], {})
+        [(position, rule, resolved, shared_orcid_conflict)] = merge_byline([citation], [row], {})
         self.assertEqual((position, rule), (1, "unique_name"))
         self.assertEqual(resolved[:3], ("Jane", "Doe", None))
         self.assertTrue(resolved[-1])
+        self.assertFalse(shared_orcid_conflict)
 
     def test_reordered_bylines_do_not_resolve_repeated_initials_by_position(self):
         citations = [{"given": "J.", "family": "Smith", "id": None},
@@ -225,7 +227,7 @@ class AuthorMergeTest(unittest.TestCase):
         byline = [{"raw_name": name, "profile_name": None, "raw_id": None, "profile_id": None}
                   for name in ["Ada Lovelace", "John Smith", "Jane Smith"]]
         entries = list(merge_byline(citations, byline, {}))
-        self.assertEqual([(pos, rule, name[0]) for pos, rule, name in entries],
+        self.assertEqual([(pos, rule, name[0]) for pos, rule, name, _ in entries],
                          [(1, "ambiguous", "J."), (2, "unique_name", "Ada"),
                           (3, "ambiguous", "J.")])
 
@@ -284,7 +286,7 @@ class AuthorMergeTest(unittest.TestCase):
             merge_authors(citations, openalex, orcids, output, partitions=3,
                           partitions_per_pass=1, threads=1, workers=1)
             result = pq.read_table(output)
-            self.assertEqual(set(root.iterdir()), {citations, openalex, orcids, output})
+            self.assertEqual(set(root.iterdir()), {citations, openalex, orcids, output, author_exclusion_path(output)})
             with self.assertRaises(FileExistsError):
                 merge_authors(citations, openalex, orcids, output)
 
@@ -311,6 +313,7 @@ class AuthorMergeTest(unittest.TestCase):
             self.assertEqual(list(scratch.iterdir()), [])
             self.assertEqual(set(root.iterdir()), {
                 citations, openalex, invalid_openalex, orcids, output, parallel_output, scratch,
+                author_exclusion_path(output), author_exclusion_path(parallel_output),
             })
 
         rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
@@ -428,9 +431,10 @@ class AuthorMergeTest(unittest.TestCase):
         self.assertIsNone(orcid_row["given"])
         self.assertFalse(orcid_row["name_complete"])
 
-    def test_merge_keeps_one_position_per_orcid_after_screening_names(self):
+    def test_merge_deduplicates_compatible_names_and_preserves_disputed_orcids(self):
         repeated = "0000-0002-1825-0097"
         partial = "0000-0002-9193-0777"
+        disputed = "0000-0001-5109-3700"
         citation_doi, openalex_doi = "10.1/abc", "10.1/empty"
         byline = [
             {"given": "J.", "family": "Doe", "orcid": repeated},
@@ -439,6 +443,8 @@ class AuthorMergeTest(unittest.TestCase):
             {"given": "Ada", "family": "Lovelace"},
             {"given": "Nan�y", "family": "Li", "orcid": partial},
             {"given": "N.", "family": "Li", "orcid": partial},
+            {"given": "Asha", "family": "Rao", "orcid": disputed},
+            {"given": "M.", "family": "Patel", "orcid": disputed},
         ]
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -452,14 +458,19 @@ class AuthorMergeTest(unittest.TestCase):
                 "authors": [json.dumps(byline), "[]"],
             }), citations)
             pq.write_table(pa.table({
-                "doi": [openalex_doi, openalex_doi],
-                "author_position": [1, 2],
-                "raw_author_name": ["Jane Doe", "Janet Doe"],
-                "author_display_name": ["Jane Doe", "Janet Doe"],
-                "raw_orcid": [repeated, repeated],
-                "author_orcid": [repeated, repeated],
+                "doi": [openalex_doi] * 3,
+                "author_position": [1, 2, 3],
+                "raw_author_name": ["Jane Doe", "Janet Doe", "J. Doe"],
+                "author_display_name": ["Jane Doe", "Janet Doe", "J. Doe"],
+                "raw_orcid": [repeated] * 3,
+                "author_orcid": [repeated] * 3,
             }), openalex)
-            pq.write_table(pa.Table.from_batches([], schema=OUTPUT_SCHEMA), orcids)
+            pq.write_table(pa.Table.from_pylist([
+                {"orcid": disputed, "given": "Meera", "surname": "Patel",
+                 "name_source": "citations", "orcid_disagreement": False},
+                {"orcid": repeated, "given": "Jane", "surname": "Doe",
+                 "name_source": "citations", "orcid_disagreement": False},
+            ], schema=OUTPUT_SCHEMA), orcids)
             merge_authors(citations, openalex, orcids, serial, partitions=3,
                           partitions_per_pass=1, workers=1, threads=1, seed=42)
             merge_authors(citations, openalex, orcids, parallel, partitions=3,
@@ -467,17 +478,84 @@ class AuthorMergeTest(unittest.TestCase):
             result = pq.read_table(parallel)
             keys = [("doi", "ascending"), ("author_position", "ascending")]
             self.assertTrue(result.sort_by(keys).equals(pq.read_table(serial).sort_by(keys), check_metadata=True))
-            self.assertEqual(set(root.iterdir()), {citations, openalex, orcids, serial, parallel})
+            self.assertEqual(set(root.iterdir()), {
+                citations, openalex, orcids, serial, parallel,
+                author_exclusion_path(serial), author_exclusion_path(parallel),
+            })
 
         rows = {(row["doi"], row["author_position"]): row for row in result.to_pylist()}
-        self.assertEqual(result.num_rows, 5)
-        self.assertEqual({pos for (paper, pos) in rows if paper == citation_doi}, {2, 3, 4, 6})
+        self.assertEqual(result.num_rows, 9)
+        self.assertEqual({pos for (paper, pos) in rows if paper == citation_doi}, {2, 3, 4, 6, 7, 8})
         self.assertTrue(rows[citation_doi, 2]["name_complete"])
         self.assertEqual(rows[citation_doi, 2]["orcid"], repeated)
+        self.assertFalse(rows[citation_doi, 2]["shared_orcid_conflict"])
         self.assertIsNone(rows[citation_doi, 3]["orcid"])
         self.assertIsNone(rows[citation_doi, 4]["orcid"])
         self.assertEqual(rows[citation_doi, 6]["given"], "N.")
-        [(position, tied)] = [(pos, row) for (paper, pos), row in rows.items() if paper == openalex_doi]
-        self.assertIn(position, (1, 2))
-        self.assertEqual(tied["orcid"], repeated)
+        self.assertEqual(rows[citation_doi, 7]["given"], "Asha")
+        self.assertFalse(rows[citation_doi, 7]["classification_blocked"])
+        self.assertEqual(rows[citation_doi, 8]["given"], "M.")
+        self.assertEqual(rows[citation_doi, 8]["given_source"], "citations")
+        self.assertEqual(rows[openalex_doi, 3]["given"], "J.")
+        for paper, pos, identifier in [
+            (citation_doi, 7, disputed), (citation_doi, 8, disputed),
+            (openalex_doi, 1, repeated), (openalex_doi, 2, repeated), (openalex_doi, 3, repeated),
+        ]:
+            row = rows[paper, pos]
+            self.assertEqual(row["orcid"], identifier)
+            self.assertTrue(row["conflict"])
+            self.assertTrue(row["shared_orcid_conflict"])
         self.assertEqual(result.schema.metadata[b"orcid_deduplication_seed"], b"42")
+
+    def test_merge_excludes_dois_with_three_consecutive_identical_names_without_orcids(self):
+        same = {"given": "Ada", "family": "Lovelace"}
+        other = {"given": "Grace", "family": "Hopper", "orcid": "0000-0002-1825-0097"}
+        citation_bylines = {
+            # A repeated ORCID elsewhere on the same DOI must not be counted
+            # as an additional removal after the whole byline is excluded.
+            "10.1/citation-repeat": [same, same, same, other, other],
+            "10.1/openalex-repeat": [],
+            "10.1/separated": [same, same, other, same],
+            "10.1/orcid-in-run": [same, dict(same, orcid=other["orcid"]), same],
+            "10.1/different-case": [same, dict(same, given="ada"), same],
+            "10.1/unnamed": [{}, {}, {}],
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            citations = root / "citations.parquet"
+            openalex = root / "openalex_authors.parquet"
+            orcids = root / "orcids.parquet"
+            output = root / "authors.parquet"
+            pq.write_table(pa.table({
+                "doi": list(citation_bylines),
+                "authors": [json.dumps(byline) for byline in citation_bylines.values()],
+            }), citations)
+            pq.write_table(pa.table({
+                "doi": ["10.1/openalex-repeat"] * 4,
+                "author_position": [1, 2, 3, 4],
+                "raw_author_name": ["Grace Hopper", "Ada Lovelace", "Ada Lovelace", "Ada Lovelace"],
+                "author_display_name": pa.nulls(4, type=pa.string()),
+                "raw_orcid": pa.nulls(4, type=pa.string()),
+                "author_orcid": pa.nulls(4, type=pa.string()),
+            }), openalex)
+            pq.write_table(pa.Table.from_batches([], schema=OUTPUT_SCHEMA), orcids)
+            merge_authors(citations, openalex, orcids, output, partitions=3, partitions_per_pass=3,
+                          workers=2, threads=2)
+            result = pq.read_table(output, columns=["doi", "author_position"])
+            exclusions = author_exclusion_path(output)
+            self.assertEqual(sorted(pq.read_table(exclusions)["doi"].to_pylist()),
+                             ["10.1/citation-repeat", "10.1/openalex-repeat"])
+            self.assertEqual(pq.read_metadata(output).metadata[b"author_exclusion_run"],
+                             pq.read_metadata(exclusions).metadata[b"author_exclusion_run"])
+
+        expected = {
+            "10.1/separated": [1, 2, 3, 4],
+            "10.1/orcid-in-run": [1, 2, 3],
+            "10.1/different-case": [1, 2, 3],
+            "10.1/unnamed": [1, 2, 3],
+        }
+        self.assertEqual(result.num_rows, sum(map(len, expected.values())))
+        self.assertEqual(set(result["doi"].to_pylist()), set(expected))
+        for doi, positions in expected.items():
+            actual = [row["author_position"] for row in result.to_pylist() if row["doi"] == doi]
+            self.assertEqual(sorted(actual), positions)

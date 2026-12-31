@@ -5,6 +5,11 @@ from time import monotonic
 from . import duckdb_batches
 
 
+def author_exclusion_path(authors):
+    """Locate the companion DOI list for a merged author export."""
+    return authors.with_name(f"{authors.stem}_excluded_dois.parquet")
+
+
 def register_doi_macros(db, partitions):
     """Register DOI normalization and bucketing on a fresh DuckDB connection.
 
