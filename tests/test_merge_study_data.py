@@ -1,8 +1,9 @@
-"""Check paper-level joins and author counts with small Parquet fixtures."""
+"""Check paper-level joins, author counts and sample selection with small Parquet fixtures."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import duckdb
 import pyarrow as pa
@@ -10,6 +11,81 @@ import pyarrow.parquet as pq
 
 from src.lib.doi import author_exclusion_path
 from src.merge_study_data import merge_study_data
+from utils import find_study_outliers
+from utils.minify_study_data import minify_study_data
+
+
+class MinifyStudyDataTest(unittest.TestCase):
+    def test_only_the_six_required_values_determine_which_rows_survive(self):
+        # The first row has zeros and missing optional values. Each middle
+        # row is missing one required value. The final row is complete.
+        study = pa.table({
+            "doi": ["10.1/example"] * 9,
+            "authors": ["[]"] * 9,
+            "year": [2020, None, 2021, 2021, 2021, 2021, 2021, 2021, 2022],
+            "supporting": [0, 1, None, 1, 1, 1, 1, 1, 1],
+            "contradicting": [0, 1, 1, None, 1, 1, 1, 1, 1],
+            "mentioning": [0, 1, 1, 1, None, 1, 1, 1, 1],
+            "total": [None] + [3] * 8,
+            "gender_blau": [0.0, 1.0, 1.0, 1.0, 1.0, None, 1.0, 1.0, 1.0],
+            "ethnicity_blau": [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, None, float("nan"), 0.5],
+            "field_name": [None] + ["Psychology"] * 8,
+            "domain_name": [None] + ["Social Sciences"] * 8,
+            "author_count": [None] + [4] * 8,
+            "author_count_source": [None] + ["authors"] * 8,
+        })
+        expected = study.take([0, 8]).select([
+            "year", "supporting", "contradicting", "mentioning", "total",
+            "gender_blau", "ethnicity_blau", "field_name", "domain_name", "author_count",
+        ])
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "study_data.parquet"
+            output = Path(directory) / "study_data_minified.parquet"
+            pq.write_table(study, source)
+            minify_study_data(source, output, batch_rows=3)
+            self.assertTrue(pq.read_table(output).equals(expected))
+            with self.assertRaises(FileExistsError):
+                minify_study_data(source, output)
+            self.assertEqual(set(Path(directory).iterdir()), {source, output})
+
+
+class FindStudyOutliersTest(unittest.TestCase):
+    def test_reports_every_flag_once_per_source_row(self):
+        study = pa.table({
+            "doi": ["10.1/example"] * 8,
+            "year": [1800, 2026, 2027, 1799, None, 2026, 2026, 2026],
+            "field_name": ["Psychology"] * 8,
+            "author_count": [1, 1, 2, 2, 3, 3, 4, 100],
+            "author_count_source": ["citations"] * 8,
+            "supporting": [0, 0, 1, None, -1, 0, 0, 1],
+            "contradicting": [0] * 8,
+            "mentioning": [0] * 8,
+            "total": [0, 0, 0, None, None, 0, 0, 1],
+            "gender_blau": [None, None, 0.0, 1.0, None, float("nan"), 0.5, 0.5],
+            "ethnicity_blau": [None, None, 1.0, 0.0, None, 0.5, 1.1, 0.5],
+        })
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "study_data.parquet"
+            output = Path(directory) / "study_data_outliers.parquet"
+            pq.write_table(study, source)
+            arguments = [
+                "find_study_outliers", "--input", str(source), "--output", str(output),
+                "--min-year", "1800", "--max-year", "2026", "--iqr-multiplier", "3",
+            ]
+            with patch("sys.argv", arguments):
+                find_study_outliers.main()
+            result = pq.read_table(output, columns=["source_row_number", "outlier_flags"])
+            flags_by_row = {row["source_row_number"]: row["outlier_flags"] for row in result.to_pylist()}
+            self.assertEqual(result.num_rows, 6)
+            self.assertEqual(flags_by_row, {
+                3: ["future_publication_year", "citation_class_exceeds_total"],
+                4: ["early_publication_year"],
+                5: ["negative_supporting"],
+                6: ["invalid_gender_blau"],
+                7: ["invalid_ethnicity_blau"],
+                8: ["high_author_count"],
+            })
+            self.assertEqual(set(Path(directory).iterdir()), {source, output})
 
 
 class MergeStudyDataTest(unittest.TestCase):
